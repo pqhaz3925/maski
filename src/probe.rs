@@ -91,7 +91,7 @@ async fn one(o: &ProbeOpts, seed: Option<u16>, dcid: net::DcidMode, primer: bool
         let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .dangerous()
-            .with_custom_certificate_verifier(crate::tls::PinVerifier::new(&o.pin, provider)?)
+            .with_custom_certificate_verifier(crate::tls::verifier(&o.pin, provider)?)
             .with_no_client_auth();
         tls.alpn_protocols = vec![b"h3".to_vec()];
         tls.key_log = Arc::new(rustls::KeyLogFile::new());
@@ -220,5 +220,63 @@ pub async fn run(o: ProbeOpts) -> Result<()> {
         tokio::time::sleep(Duration::from_millis(o.gap_ms)).await;
     }
     println!("PASS {pass}/{}", o.count);
+    Ok(())
+}
+
+/// `maski request`: one HTTP/3 request on a fresh connection, as a scanner would send it; prints
+/// the status line, the headers and the body size (and the body itself when it is short text).
+/// `protocol` makes it an extended CONNECT with that `:protocol` (e.g. `connect-ip`); `auth`
+/// adds `Authorization: Basic`. Exit status 0 whatever the server answered.
+pub async fn request(server: SocketAddr, sni: &str, pin: &str, interface: Option<&str>, method: &str, path: &str,
+    protocol: Option<&str>, auth: Option<(&str, &str)>, tuning: &QuicTuning) -> Result<()> {
+    let cc = crate::client::client_config(tuning, pin)?;
+    let raw = net::udp_socket("0.0.0.0:0".parse()?, interface, tuning.sockbuf)?;
+    let sock = KillableSocket::new(raw, Arc::new(AtomicU64::new(0)), Instant::now(), Default::default())?;
+    let ep = quinn::Endpoint::new_with_abstract_socket(net::endpoint_config(), None, sock, Arc::new(quinn::TokioRuntime))?;
+    let conn = tokio::time::timeout(Duration::from_secs(5), ep.connect_with(cc, server, sni)?).await
+        .map_err(|_| anyhow::anyhow!("handshake timeout"))??;
+    let (mut driver, mut send_req) = h3::client::builder()
+        .enable_extended_connect(true)
+        .enable_datagram(true)
+        .build::<_, _, Bytes>(h3_quinn::Connection::new(conn.clone()))
+        .await?;
+    tokio::spawn(async move { let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await; });
+    let m = Method::from_bytes(method.as_bytes())?;
+    let uri = if m == Method::CONNECT && protocol.is_none() {
+        http::Uri::builder().authority(path).build()?
+    } else {
+        http::Uri::builder().scheme("https").authority(sni).path_and_query(path).build()?
+    };
+    let mut req = Request::builder().method(m).uri(uri);
+    if let Some((u, p)) = auth {
+        req = req.header("authorization", format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{u}:{p}"))));
+    }
+    if let Some(p) = protocol {
+        let p: Protocol = p.parse().map_err(|_| anyhow::anyhow!("unknown :protocol {p}"))?;
+        req = req.header("capsule-protocol", "?1").extension(p);
+    }
+    let t0 = Instant::now();
+    let mut stream = send_req.send_request(req.body(())?).await?;
+    if protocol.is_none() {
+        stream.finish().await?;
+    }
+    let resp = stream.recv_response().await?;
+    let dt = t0.elapsed();
+    println!("{:?} {}", resp.version(), resp.status());
+    for (k, v) in resp.headers() {
+        println!("{k}: {}", v.to_str().unwrap_or("?"));
+    }
+    let mut body = Vec::new();
+    if resp.status() != StatusCode::OK || protocol.is_none() {
+        while let Ok(Ok(Some(mut d))) = tokio::time::timeout(Duration::from_secs(3), stream.recv_data()).await {
+            body.extend_from_slice(&d.copy_to_bytes(d.remaining()));
+        }
+    }
+    println!("-- body {} bytes, response after {} ms", body.len(), dt.as_millis());
+    if body.len() <= 1024 && body.iter().all(|&b| b == b'\n' || b == b'\r' || (0x20..0x7f).contains(&b)) {
+        print!("{}", String::from_utf8_lossy(&body));
+    }
+    conn.close(0u32.into(), b"");
+    let _ = tokio::time::timeout(Duration::from_millis(200), ep.wait_idle()).await;
     Ok(())
 }

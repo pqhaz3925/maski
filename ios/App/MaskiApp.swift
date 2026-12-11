@@ -57,7 +57,8 @@ struct MaskiApp: App {
             .onReceive(tick) { _ in
                 guard phase == .active || Driver.shared.isRunning else { return }
                 Task {
-                    await ctl.refresh()
+                    let chartVisible = phase == .active && path.isEmpty && !importing && !Driver.shared.isRunning
+                    await ctl.refresh(probe: chartVisible)
                     if Driver.shared.isRunning && ctl.status == .connected { await ctl.drain() }
                 }
             }

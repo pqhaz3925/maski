@@ -29,7 +29,9 @@ struct ProcMetrics {
             m.footprint = vm.phys_footprint
             m.footprintPeak = UInt64(max(vm.ledger_phys_footprint_peak, 0))
         }
+        #if os(iOS)
         m.available = UInt64(os_proc_available_memory())
+        #endif
         var ru = rusage()
         if getrusage(RUSAGE_SELF, &ru) == 0 {
             m.cpuUs = UInt64(ru.ru_utime.tv_sec) * 1_000_000 + UInt64(ru.ru_utime.tv_usec)
@@ -75,6 +77,9 @@ struct Sample {
                 "qdrop": s.queue_drops, "bw": s.bw_bps, "cwnd": s.cwnd,
                 // Interface fallback (maski_set_alternates).
                 "fb": s.fallbacks, "fbret": s.fb_returns, "probes": s.fb_probes, "pfail": s.fb_probe_fails, "onalt": s.on_alternate,
+                // Packet accounting (docs/upload-loss.md): packets in, datagrams that found quinn's
+                // send queue full, accepted datagrams quinn dropped unsent.
+                "pin": s.pkts_in, "qfull": s.queue_full, "qsilent": s.queue_silent,
             ] as [String: Any]
         }
         return d

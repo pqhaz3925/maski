@@ -1,11 +1,14 @@
 # XcodeGen spec: `xcodegen` in this directory generates Maski.xcodeproj (git-ignored).
 # Build the Rust library first: ../tools/build-apple.sh (target/aarch64-apple-ios/apple/libmaski.a).
 # Device only (the library has no simulator slice).
+# macOS (MaskiMac + MaskiMacTunnel + MaskiMacProxy, sources in Mac/ plus shared files): ./build-mac.sh
+# (needs ../target/aarch64-apple-darwin/apple/libmaski.a, also from ../tools/build-apple.sh).
 name: Maski
 options:
   bundleIdPrefix: org.example
   deploymentTarget:
     iOS: "26.0"
+    macOS: "26.0"
 settings:
   base:
     SWIFT_VERSION: "5.9"
@@ -23,7 +26,8 @@ targets:
         excludes: [Info.plist]
       - path: Shared
       # Git-ignored: {"server","pin","user","pass"} (see README.md); seeds the first profile.
-      - path: Config/server.json
+      - path: Config
+        includes: [server.json]
         buildPhase: resources
         optional: true
     info:
@@ -90,3 +94,132 @@ targets:
         HEADER_SEARCH_PATHS: $(SRCROOT)/../include
         LIBRARY_SEARCH_PATHS: $(SRCROOT)/../target/aarch64-apple-ios/apple
         OTHER_LDFLAGS: [-lmaski, -framework, Security, -framework, CoreTelephony]
+
+  # --- macOS: the app (main window + menu bar), the packet tunnel and the per-app bypass proxy.
+  # Both providers are app extensions (sandboxed, user context): TN3134 allows packet tunnel and
+  # transparent proxy app extensions on macOS for App Store / development signing, so no system
+  # extension (and no root) is needed. Shared code is referenced from Shared/, App/, Tunnel/.
+  MaskiMac:
+    type: application
+    platform: macOS
+    sources:
+      - path: Mac/App
+        excludes: [Info.plist]
+      - path: Mac/Common
+      - path: Shared
+      - path: App/UI/Mark.swift
+      - path: App/Net.swift
+    info:
+      path: Mac/App/Info.plist
+      properties:
+        CFBundleDisplayName: maski
+        CFBundleName: maski
+        CFBundleDevelopmentRegion: ru
+        LSApplicationCategoryType: public.app-category.utilities
+        MaskiKeychainGroup: $(TeamIdentifierPrefix)org.example.maski.shared
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSPrincipalClass: NSApplication
+        CFBundleURLTypes:
+          - CFBundleURLName: org.example.maski
+            CFBundleURLSchemes: [maski]
+    entitlements:
+      path: Mac/App/App.entitlements
+      properties:
+        com.apple.developer.networking.networkextension: [packet-tunnel-provider, app-proxy-provider]
+        com.apple.security.application-groups: [group.org.example.maski]
+        keychain-access-groups: [$(TeamIdentifierPrefix)org.example.maski.shared]
+    dependencies:
+      - target: MaskiMacTunnel
+        embed: true
+      - target: MaskiMacProxy
+        embed: true
+    settings:
+      base:
+        PRODUCT_NAME: maski
+        PRODUCT_MODULE_NAME: MaskiMac
+        PRODUCT_BUNDLE_IDENTIFIER: org.example.maski
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ARCHS: arm64
+        ENABLE_HARDENED_RUNTIME: YES
+        OTHER_LDFLAGS: [-framework, Security, -framework, SystemConfiguration]
+
+  MaskiMacTunnel:
+    type: app-extension
+    platform: macOS
+    sources:
+      - path: Mac/Tunnel
+        excludes: [Info.plist]
+      - path: Mac/Common
+      - path: Shared
+      - path: Tunnel/Tracker.swift
+      - path: Tunnel/Metrics.swift
+      - path: Tunnel/tunfd.c
+      - path: Tunnel/ru4.txt
+        buildPhase: resources
+    info:
+      path: Mac/Tunnel/Info.plist
+      properties:
+        CFBundleDisplayName: maski Tunnel
+        MaskiKeychainGroup: $(TeamIdentifierPrefix)org.example.maski.shared
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).PacketTunnelProvider
+    entitlements:
+      path: Mac/Tunnel/Tunnel.entitlements
+      properties:
+        com.apple.security.app-sandbox: true
+        com.apple.security.network.client: true
+        com.apple.security.network.server: true
+        com.apple.developer.networking.networkextension: [packet-tunnel-provider]
+        com.apple.security.application-groups: [group.org.example.maski]
+        keychain-access-groups: [$(TeamIdentifierPrefix)org.example.maski.shared]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.example.maski.tunnel
+        ARCHS: arm64
+        ENABLE_HARDENED_RUNTIME: YES
+        SWIFT_OBJC_BRIDGING_HEADER: Mac/Tunnel/Bridging.h
+        HEADER_SEARCH_PATHS: $(SRCROOT)/../include $(SRCROOT)/Tunnel
+        LIBRARY_SEARCH_PATHS: $(SRCROOT)/../target/aarch64-apple-darwin/apple
+        OTHER_LDFLAGS: [-lmaski, -framework, Security, -framework, SystemConfiguration]
+
+  MaskiMacProxy:
+    type: app-extension
+    platform: macOS
+    sources:
+      - path: Mac/Proxy
+        excludes: [Info.plist]
+      - path: Mac/Common
+      - path: Shared/Shared.swift
+      - path: Shared/Profile.swift
+      - path: Shared/Routes.swift
+    info:
+      path: Mac/Proxy/Info.plist
+      properties:
+        CFBundleDisplayName: maski Bypass
+        MaskiMacGroup: $(TeamIdentifierPrefix)org.example.maski
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.networkextension.app-proxy
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).BypassProxyProvider
+    entitlements:
+      path: Mac/Proxy/Proxy.entitlements
+      properties:
+        com.apple.security.app-sandbox: true
+        com.apple.security.network.client: true
+        com.apple.security.network.server: true
+        com.apple.developer.networking.networkextension: [app-proxy-provider]
+        # The App ID org.example.maski.proxy has no App Groups capability (Xcode does not add it
+        # for macOS), so its profile does not authorise group.org.example.maski and macOS 27 denies
+        # the extension that container (TCC kTCCServiceSystemPolicyAppDataDetailed). The
+        # macOS-style group (team prefix) needs no profile entry: bypass.log goes there.
+        com.apple.security.application-groups: [group.org.example.maski, $(TeamIdentifierPrefix)org.example.maski]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.example.maski.proxy
+        ARCHS: arm64
+        ENABLE_HARDENED_RUNTIME: YES

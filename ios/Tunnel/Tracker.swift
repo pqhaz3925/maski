@@ -1,6 +1,6 @@
 // Session record and journal events of the extension (runs on the provider queue).
 //
-//  * Session: latency points (QUIC smoothed RTT) every sampler tick, network-type marks, counters;
+//  * Session: fresh QUIC RTT observations, network-type marks, counters;
 //    saved to session.json in the App Group every 10 s and on every event, so a killed
 //    extension loses at most 10 s of points. At start the previous session.json moves
 //    to session-prev.json; one without an end means the last instance died -> "restart" event.
@@ -8,7 +8,9 @@
 //    of `silent_ms` (time since anything arrived from the server) records the longest silence until
 //    traffic flows again. That is the pause of the switch, or of a reconnect / an outage.
 
+#if os(iOS)
 import CoreTelephony
+#endif
 import Foundation
 import Network
 import NetworkExtension
@@ -22,7 +24,13 @@ final class Tracker {
     private var lastSave: UInt64 = 0
     private var lastRec: UInt64 = 0
     private var rttMs: Double = 0
+    private var latency = LatencyRecorder()
+    #if os(iOS)
     private let tel = CTTelephonyNetworkInfo()
+    #endif
+    /// macOS: the label of an interface by its BSD name ("Ethernet", "Wi-Fi", "Модем"), from the
+    /// app's channel list; the tunnel's interface is the provider's choice, not the path's first.
+    var nameLabel: ((String) -> String?)?
 
     /// A running pause measurement.
     private struct Watch {
@@ -35,6 +43,8 @@ final class Tracker {
         var thr: UInt64
         /// Why the tunnel moved by itself (fallback / return), nil for the OS's own path changes.
         var reason: String? = nil
+        /// A provisional row was written (the pause passed a minute).
+        var noted = false
     }
     private var watch: Watch?
     private var fast: DispatchSourceTimer?
@@ -60,6 +70,9 @@ final class Tracker {
     // MARK: network type
 
     private func cellLabel() -> String {
+        #if !os(iOS)
+        return "Модем"
+        #else
         var tech: String?
         if let id = tel.dataServiceIdentifier { tech = tel.serviceCurrentRadioAccessTechnology?[id] }
         if tech == nil { tech = tel.serviceCurrentRadioAccessTechnology?.values.first }
@@ -72,6 +85,7 @@ final class Tracker {
         case CTRadioAccessTechnologyGPRS, CTRadioAccessTechnologyEdge, CTRadioAccessTechnologyCDMA1x: return "2G"
         default: return "LTE"
         }
+        #endif
     }
 
     /// Type label of an interface by its NWInterface type.
@@ -103,14 +117,14 @@ final class Tracker {
     func firstPath(_ path: Network.NWPath, iface: String?) {
         pathIface = iface
         tunIface = iface
-        netLabel = label(path) ?? "—"
+        netLabel = iface.flatMap { nameLabel?($0) } ?? label(path) ?? "—"
         session.nets = [NetMark(t: session.start, n: netLabel)]
     }
 
     /// A path update after the first one.
     func path(_ path: Network.NWPath, iface: String?, stats: MaskiStats?) {
         let now = nowMs()
-        guard let new = label(path), iface != nil else {
+        guard let new = iface.flatMap({ nameLabel?($0) }) ?? label(path), iface != nil else {
             if lostAt == nil { lostAt = now }
             return
         }
@@ -202,13 +216,20 @@ final class Tracker {
         }
     }
 
+    func currentLatency(_ st: MaskiStats?) -> LPoint? {
+        guard let st, st.connected, st.silent_ms < 1500 else { return nil }
+        return latency.current(in: session, now: nowMs(), generation: st.generation, migrations: st.migrations)
+    }
+
     /// Sampler tick (connected, with stats).
-    func tick(_ st: MaskiStats, now: UInt64) {
+    func tick(_ st: MaskiStats, observation: MaskiRttSample, now: UInt64) {
         session.last = now
         session.bytes = st.tx_bytes + st.rx_bytes
         if st.connected && st.rtt_us > 0 && st.silent_ms < 1500 {
             rttMs = Double(st.rtt_us) / 1000
-            session.add(LPoint(t: now, r: Float(rttMs)))
+            // Keep smoothed RTT for outage thresholds. Only the display uses the latest observation.
+            latency.record(in: &session, now: now, generation: st.generation, migrations: st.migrations,
+                           stamp: observation.stamp_us, ageMs: observation.age_ms, valueUs: observation.value_us)
         }
         if watch == nil && st.silent_ms > 1500 {
             watch = Watch(net: false, t0: now - min(st.silent_ms, now), from: netLabel, to: netLabel, maxSilent: st.silent_ms,
@@ -244,10 +265,21 @@ final class Tracker {
             return
         }
         w.maxSilent = max(w.maxSilent, st.silent_ms)
-        watch = w
         let el = now > w.t0 ? now - w.t0 : 0
         let flowing = st.silent_ms < 400
-        if (w.net && el >= 2500 && flowing) || (!w.net && flowing) || el > 60_000 {
+        // An outage is measured to its end, however long: it used to be cut at a minute, and the
+        // next sampler tick started a new measurement of the same silence, finished at once; one
+        // row every 2 s for the rest of the outage. After a minute one provisional row (so a
+        // killed extension still leaves one); the final row replaces it (Journal.collapse).
+        if el >= 60_000 && !w.noted {
+            w.noted = true
+            journal(JEvent(t: w.t0, k: w.net ? .net : .drop, a: w.net ? w.from : nil, b: w.net ? w.to : nil,
+                           v: Double(max(w.maxSilent, el)), r: w.reason, p: true))
+            // A long outage: 1 Hz is plenty from here on.
+            fast?.schedule(deadline: .now() + .seconds(1), repeating: .seconds(1), leeway: .milliseconds(100))
+        }
+        watch = w
+        if (w.net && el >= 2500 && flowing) || (!w.net && flowing) {
             finish(w, now: now)
         }
     }

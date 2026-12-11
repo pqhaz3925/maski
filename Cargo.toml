@@ -16,6 +16,8 @@ required-features = ["cli"]
 
 [features]
 default = ["cli"]
+# Experimental recovery timing for one-way stalls on very slow paths.
+adaptive-ack = []
 # Command line tool: server, probe, TUN creation, logging setup.
 cli = ["dep:clap", "dep:rcgen", "dep:tracing-subscriber"]
 # C API for an Apple Network Extension (include/maski.h).
@@ -24,6 +26,10 @@ ffi = ["dep:serde", "dep:serde_json", "dep:cbindgen", "dep:tracing-subscriber"]
 [dependencies]
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
 quinn-proto = { version = "0.11.19", default-features = false }
+# Apple: batch UDP send/receive (sendmsg_x / recvmsg_x, several datagrams per syscall). Only used
+# when segmentation offload is on (`gso`): one sendmsg per datagram capped the Mac extension's
+# upload at ~400 Mbit/s (58 % of its one busy thread sat in sendmsg).
+quinn-udp = { version = "0.5", default-features = false, features = ["fast-apple-datapath"] }
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
 http = "1"
@@ -39,6 +45,8 @@ socket2 = "0.5"
 ring = "0.17"
 libc = "0.2"
 sha2 = "0.10"
+# Mozilla's root list compiled in, for the client's `--pin webpki` (a server with a real certificate).
+webpki-roots = "1"
 hex = "0.4"
 base64 = "0.22"
 tracing = "0.1"
@@ -57,6 +65,9 @@ debug = 1
 
 [patch.crates-io]
 h3 = { path = "vendor/h3" }
+# quinn-proto 0.11.19 with two small local changes for the first datagram on a new UDP flow
+# (vendor/quinn-proto/MASKI-PATCH.md).
+quinn-proto = { path = "vendor/quinn-proto" }
 
 # Apple Network Extension library: small, and a panic must never unwind into Swift.
 [profile.apple]

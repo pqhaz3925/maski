@@ -9,6 +9,10 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+/**
+ * The tunnel is up: {"address","max_packet","attempts","connect_ms"} and "dns", the server's
+ * resolver, when the server names it (not from older servers, nor through a helper).
+ */
 #define MASKI_EVENT_CONNECTED 1
 
 #define MASKI_EVENT_FAILED 2
@@ -20,6 +24,12 @@
  * {"from","to","why","silent_ms"}, `why` = unreachable | silent | failed_return | probe | alt_gone.
  */
 #define MASKI_EVENT_PATH 4
+
+/**
+ * The server gave the tunnel another address on a reconnect: {"address"}. Apply it to the tunnel
+ * settings at once; packets from the old address are refused by the server.
+ */
+#define MASKI_EVENT_ADDRESS 5
 
 /**
  * Opaque handle returned by `maski_start`.
@@ -72,7 +82,32 @@ typedef struct {
     uint64_t fb_probes;
     uint64_t fb_probe_fails;
     bool on_alternate;
+    /**
+     * IP packets handed to the library for sending.
+     */
+    uint64_t pkts_in;
+    /**
+     * Datagrams that found quinn's send queue full (quinn then drops its oldest queued ones).
+     */
+    uint64_t queue_full;
+    /**
+     * Accepted datagrams quinn's send queue evicted unsent, silently (its own count,
+     * `ConnectionStats::datagram_send_dropped`; retransmit-queue drops are not in it).
+     */
+    uint64_t queue_silent;
 } MaskiStats;
+
+/**
+ * Single observation for the UI. A zero stamp means there is no measurement.
+ */
+typedef struct {
+    /**
+     * Opaque monotonic timestamp, stable across polls of the same sample.
+     */
+    uint64_t stamp_us;
+    uint64_t age_ms;
+    uint64_t value_us;
+} MaskiRttSample;
 
 /**
  * Log lines (`maski_set_log`): `line` is NUL-terminated UTF-8 without a trailing newline.
@@ -113,8 +148,25 @@ size_t maski_send_packets(const MaskiHandle *h,
                           size_t count);
 
 /**
+ * Request one idle-path latency measurement for the visible iPhone chart.
+ *
+ * # Safety
+ * `h` must be NULL or a live handle returned by `maski_start`.
+ */
+void maski_request_rtt(const MaskiHandle *h);
+
+/**
+ * Report a provider wake to the running client's path detector.
+ *
+ * # Safety
+ * `h` must be NULL or a live handle returned by `maski_start`.
+ */
+void maski_provider_woke(const MaskiHandle *h);
+
+/**
  * The network path changed (NWPathMonitor): move to a fresh socket pinned to `interface`
- * (NULL = keep the current pin, "" = unpinned) and restart path-failure detection.
+ * (NULL = keep the current pin, "" = unpinned) and restart path-failure detection. Before
+ * MASKI_EVENT_CONNECTED: the next connection attempts, starting at once, bind `interface`.
  *
  * # Safety
  * `interface` must be NULL or a valid NUL-terminated string.
@@ -148,6 +200,15 @@ void maski_test_blackhole(const MaskiHandle *h, const char *interface, int32_t m
  * `out` must be valid for writes.
  */
 bool maski_stats(const MaskiHandle *h, MaskiStats *out);
+
+/**
+ * Read counters and the latest RTT observation from one snapshot. Keeps the
+ * size and meaning of the original MaskiStats unchanged.
+ *
+ * # Safety
+ * `out` and the optional non-null `sample` must be distinct and writable.
+ */
+bool maski_stats_with_rtt(const MaskiHandle *h, MaskiStats *out, MaskiRttSample *sample);
 
 /**
  * Stop the client, wait for its thread to finish (after `MASKI_EVENT_STOPPED`) and free the handle.

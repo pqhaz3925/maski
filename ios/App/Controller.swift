@@ -44,7 +44,12 @@ final class Controller: ObservableObject {
     // Data for Home.
     @Published var live: Session?
     @Published var lastSession: Session?
-    @Published var rttMs: Double?
+    @Published var latency: LPoint?
+    var rttMs: Double? {
+        guard let latency, latency.isFresh(at: nowMs()) else { return nil }
+        return Double(latency.r)
+    }
+    private var refreshID: UInt64 = 0
     @Published var netLabel = ""
 
     // Profiles and settings.
@@ -154,19 +159,26 @@ final class Controller: ObservableObject {
     var isUp: Bool { status == .connected || status == .reasserting }
 
     /// Live session from the extension while up; the last session from the App Group otherwise.
-    func refresh() async {
+    func refresh(probe: Bool = false) async {
+        refreshID &+= 1
+        let request = refreshID
         if status == .connected || status == .reasserting || status == .connecting {
-            if status != .connecting, let r = await send(["cmd": "session"]), let s = r["session"] as? String,
+            let reply = status == .connecting ? nil : await send(["cmd": "session", "probe": probe && status == .connected])
+            guard request == refreshID else { return }
+            if let r = reply, let s = r["session"] as? String,
                let sess = try? JSONDecoder().decode(Session.self, from: Data(s.utf8)) {
                 live = sess
-                rttMs = (r["rtt_ms"] as? NSNumber)?.doubleValue
+                latency = sess.pts.last.flatMap { p in
+                    (r["rtt_at"] as? NSNumber)?.uint64Value == p.t ? p : nil
+                }
                 netLabel = r["net"] as? String ?? ""
                 return
             }
+            latency = nil
             live = Session.load(Shared.session)
         } else {
             live = nil
-            rttMs = nil
+            latency = nil
         }
         lastSession = Session.load(Shared.session) ?? Session.load(Shared.prevSession)
     }
@@ -257,6 +269,22 @@ final class Controller: ObservableObject {
         currentID = id
         Shared.defaults.set(id, forKey: Pref.profile)
         if was != id, isUp {
+            Task {
+                await turnOff()
+                for _ in 0..<50 where status != .disconnected { try? await Task.sleep(nanoseconds: 100_000_000) }
+                await turnOn()
+            }
+        }
+    }
+
+    /// «Повторная отправка» of a profile (the library's `arq`; takes effect only with a server that
+    /// has it); a running tunnel on that profile reconnects to apply it.
+    func setArq(_ id: String, _ on: Bool) {
+        guard var p = profiles.first(where: { $0.id == id }), p.arqOn != on else { return }
+        p.arqOn = on
+        ProfileStore.save(p)
+        profiles = ProfileStore.all()
+        if id == current?.id, isUp {
             Task {
                 await turnOff()
                 for _ in 0..<50 where status != .disconnected { try? await Task.sleep(nanoseconds: 100_000_000) }

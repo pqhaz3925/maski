@@ -1,6 +1,7 @@
 /* End-to-end check of the C API in callback mode (no TUN, no root):
  * maski_start -> CONNECTED -> ICMP echoes to 10.90.0.1 through maski_send_packets, replies through the
  * packets callback -> maski_network_changed (fresh socket) -> more echoes -> maski_stats -> maski_stop.
+ * MASKI_TARGET overrides the echo target (default 10.90.0.1, the server's tunnel address).
  * build: tools/ffi_smoke.sh ; run: MASKI_CONFIG='{...json...}' ./target/apple-linktest/ffi_smoke */
 #include <arpa/inet.h>
 #include <stdatomic.h>
@@ -35,7 +36,7 @@ static uint16_t csum(const uint8_t *b, size_t n) {
 static void echo(MaskiHandle *h, uint16_t seq) {
     uint8_t pk[60] = {0x45, 0, 0, 60, 0, 0, 0x40, 0, 64, 1};
     inet_pton(AF_INET, my_addr, pk + 12);
-    inet_pton(AF_INET, "10.90.0.1", pk + 16);
+    inet_pton(AF_INET, getenv("MASKI_TARGET") ? getenv("MASKI_TARGET") : "10.90.0.1", pk + 16);
     uint16_t c = csum(pk, 20); pk[10] = c >> 8; pk[11] = c;
     pk[20] = 8; pk[24] = 0x6d; pk[26] = seq >> 8; pk[27] = seq;
     memset(pk + 28, 0x55, 32);

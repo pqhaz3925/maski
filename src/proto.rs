@@ -8,6 +8,11 @@ pub const CAP_ADDRESS_ASSIGN: u64 = 0x01;
 pub const CAP_ADDRESS_REQUEST: u64 = 0x02;
 pub const CAP_ROUTE_ADVERTISEMENT: u64 = 0x03;
 
+/// Response header of an accepted CONNECT-IP request: the server's own tunnel address, where its
+/// resolver listens. RFC 9484 has no way to say which address is the server's or the resolver
+/// (the ROUTE_ADVERTISEMENT is all of IPv4 and ADDRESS_ASSIGN names only the client's).
+pub const DNS_HEADER: &str = "maski-dns";
+
 pub fn varint_len(v: u64) -> usize {
     match v {
         0..=63 => 1,
@@ -173,28 +178,55 @@ pub fn parse_routes(mut b: &[u8]) -> Option<Vec<Range>> {
     Some(out)
 }
 
-/// Incremental capsule parser over the request-stream DATA bytes.
+/// Largest capsule payload the reader keeps. Ours are a few dozen bytes (one ADDRESS_ASSIGN /
+/// ADDRESS_REQUEST entry, one route range); the cap is a guess with ample room (~600 IPv6 ranges).
+/// Without it a peer could declare a huge length and the reader would keep everything sent after
+/// it: reading the stream returns its flow-control credit, so the window bounds nothing here.
+pub const MAX_CAPSULE: usize = 16 * 1024;
+
+/// Incremental capsule parser over the request-stream DATA bytes. Keeps at most one capsule of up
+/// to `MAX_CAPSULE` bytes (+ header) plus the last pushed chunk; a longer capsule, whatever its
+/// type, is dropped as it arrives (RFC 9297 §3.2 for unknown types).
 #[derive(Default)]
 pub struct CapsuleReader {
     buf: Vec<u8>,
+    /// Bytes of an oversize capsule's body still to be discarded.
+    skip: u64,
 }
 
 impl CapsuleReader {
-    pub fn push(&mut self, data: &[u8]) {
+    pub fn push(&mut self, mut data: &[u8]) {
+        if self.skip > 0 {
+            let n = self.skip.min(data.len() as u64);
+            self.skip -= n;
+            data = &data[n as usize..];
+        }
         self.buf.extend_from_slice(data);
     }
 
     pub fn next(&mut self) -> Option<(u64, Vec<u8>)> {
-        let (t, n1) = get_varint(&self.buf)?;
-        let (len, n2) = get_varint(&self.buf[n1..])?;
-        let start = n1 + n2;
-        let end = start + len as usize;
-        if self.buf.len() < end {
-            return None;
+        loop {
+            let (t, n1) = get_varint(&self.buf)?;
+            let (len, n2) = get_varint(&self.buf[n1..])?;
+            let start = n1 + n2;
+            if len > MAX_CAPSULE as u64 {
+                let have = (self.buf.len() - start) as u64;
+                let n = len.min(have);
+                self.skip = len - n;
+                self.buf.drain(..start + n as usize);
+                if self.skip > 0 {
+                    return None;
+                }
+                continue;
+            }
+            let end = start + len as usize;
+            if self.buf.len() < end {
+                return None;
+            }
+            let payload = self.buf[start..end].to_vec();
+            self.buf.drain(..end);
+            return Some((t, payload));
         }
-        let payload = self.buf[start..end].to_vec();
-        self.buf.drain(..end);
-        Some((t, payload))
     }
 }
 
@@ -227,5 +259,52 @@ mod tests {
         let (t, p) = cr.next().unwrap();
         assert_eq!(t, CAP_ROUTE_ADVERTISEMENT);
         assert_eq!(parse_routes(&p).unwrap(), vec![r]);
+    }
+
+    /// A capsule that declares a huge length (here unknown type 0x2a, 2^40 bytes) must not make
+    /// the reader keep its body: it is skipped as it arrives (RFC 9297 §3.2), and a capsule
+    /// behind it, in the same chunk, still comes out.
+    #[test]
+    fn capsule_oversize_is_skipped_not_buffered() {
+        let a = Assigned { request_id: 7, ip: "10.90.0.9".parse().unwrap(), prefix: 32 };
+        let mut cr = CapsuleReader::default();
+        let mut hdr = Vec::new();
+        put_varint(&mut hdr, 0x2a);
+        put_varint(&mut hdr, 1 << 40);
+        // Header split across pushes.
+        cr.push(&hdr[..1]);
+        assert!(cr.next().is_none());
+        cr.push(&hdr[1..]);
+        assert!(cr.next().is_none());
+        let chunk = vec![0u8; 1200];
+        for _ in 0..4096 {
+            cr.push(&chunk);
+            assert!(cr.next().is_none());
+            assert!(cr.buf.len() <= MAX_CAPSULE + 16 + chunk.len(), "retained {} bytes", cr.buf.len());
+        }
+        // Oversize body (known type too) ending mid-push, an ADDRESS_ASSIGN right behind it.
+        let mut cr = CapsuleReader::default();
+        let mut all = Vec::new();
+        put_varint(&mut all, CAP_ADDRESS_ASSIGN);
+        put_varint(&mut all, (MAX_CAPSULE + 5000) as u64);
+        all.extend(std::iter::repeat(0xee).take(MAX_CAPSULE + 5000));
+        all.extend(address_assign(&[a]));
+        let mut out = Vec::new();
+        for c in all.chunks(1300) {
+            cr.push(c);
+            while let Some(x) = cr.next() { out.push(x); }
+            assert!(cr.buf.len() <= MAX_CAPSULE + 16 + 1300, "retained {} bytes", cr.buf.len());
+        }
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, CAP_ADDRESS_ASSIGN);
+        assert_eq!(parse_assign(&out[0].1).unwrap(), vec![a]);
+        // A capsule at the cap still comes out whole.
+        let mut cr = CapsuleReader::default();
+        let mut c = Vec::new();
+        put_varint(&mut c, CAP_ROUTE_ADVERTISEMENT);
+        put_varint(&mut c, MAX_CAPSULE as u64);
+        c.extend(std::iter::repeat(1).take(MAX_CAPSULE));
+        cr.push(&c);
+        assert_eq!(cr.next().map(|(t, p)| (t, p.len())), Some((CAP_ROUTE_ADVERTISEMENT, MAX_CAPSULE)));
     }
 }

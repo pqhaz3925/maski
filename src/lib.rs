@@ -6,6 +6,7 @@
 //! [`client::PacketOut`] (a TUN device or a callback). [`ffi`] wraps that in a C API with its own
 //! runtime thread for an Apple Network Extension.
 
+pub mod arq;
 pub mod client;
 pub mod net;
 pub mod proto;
@@ -18,6 +19,8 @@ pub mod probe;
 pub mod server;
 #[cfg(feature = "cli")]
 pub mod users;
+#[cfg(feature = "cli")]
+pub mod web;
 
 #[cfg(feature = "ffi")]
 pub mod ffi;

@@ -1,6 +1,6 @@
 // Server profiles in the Keychain, shared with the extension through the keychain access group.
 // Link format (also the QR payload), see ../README.md:
-//   maski://add?name=<name>&server=<host>:<port>&user=<user>&pass=<pass>&pin=<sha256 hex>[&sni=<sni>]
+//   maski://add?name=<name>&server=<host>:<port>&user=<user>&pass=<pass>&pin=<sha256 hex>[&sni=<sni>][&arq=1]
 
 import Foundation
 import Security
@@ -16,6 +16,15 @@ struct Profile: Codable, Identifiable, Equatable {
     /// Empty: the library's default SNI.
     var sni: String = ""
     var created: Double = Date().timeIntervalSince1970
+    /// «Повторная отправка» (in-tunnel loss recovery, the library's `arq`): used only when the
+    /// server runs with it too (agreed by a header; without it the tunnel works as before).
+    /// Optional so that profiles saved before it decode unchanged and stay off; `nil` = off.
+    var arq: Bool? = nil
+
+    var arqOn: Bool {
+        get { arq ?? false }
+        set { arq = newValue ? true : nil }
+    }
 
     /// "host:port" (IPv6 literals in brackets).
     var server: String { host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)" }
@@ -45,7 +54,9 @@ struct Profile: Codable, Identifiable, Equatable {
         guard let name = q["name"], !name.isEmpty, let srv = q["server"], let (h, p) = parseServer(srv),
               let user = q["user"], let pass = q["pass"], let pin = q["pin"]?.lowercased(),
               pin.count == 64, pin.allSatisfy(\.isHexDigit) else { return nil }
-        return Profile(name: name, host: h, port: p, user: user, pass: pass, pin: pin, sni: q["sni"] ?? "")
+        var prof = Profile(name: name, host: h, port: p, user: user, pass: pass, pin: pin, sni: q["sni"] ?? "")
+        prof.arqOn = ["1", "true", "on", "yes"].contains((q["arq"] ?? "").lowercased())
+        return prof
     }
 
     var link: String {
@@ -56,6 +67,7 @@ struct Profile: Codable, Identifiable, Equatable {
                      URLQueryItem(name: "user", value: user), URLQueryItem(name: "pass", value: pass),
                      URLQueryItem(name: "pin", value: pin)]
         if !sni.isEmpty { items.append(URLQueryItem(name: "sni", value: sni)) }
+        if arqOn { items.append(URLQueryItem(name: "arq", value: "1")) }
         c.queryItems = items
         // URLComponents leaves "+" and "&"-safe characters alone; encode "+" so it survives form decoders.
         return (c.string ?? "").replacingOccurrences(of: "+", with: "%2B")
@@ -68,6 +80,10 @@ enum ProfileStore {
     private static func base() -> [String: Any] {
         var q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service]
         if !Shared.keychainGroup.isEmpty { q[kSecAttrAccessGroup as String] = Shared.keychainGroup }
+        #if os(macOS)
+        // Access groups (shared with the tunnel extension) exist only in the iOS-style keychain.
+        q[kSecUseDataProtectionKeychain as String] = true
+        #endif
         return q
     }
 

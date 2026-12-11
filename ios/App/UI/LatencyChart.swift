@@ -8,6 +8,7 @@ struct LatencyChart: View {
     var session: Session?
     /// Live session: accent colours, capsules, change times, the current point.
     var live: Bool
+    var showCurrent: Bool
     var now: Date = Date()
 
     private struct P: Identifiable {
@@ -15,12 +16,20 @@ struct LatencyChart: View {
         var t: Date
         var r: Double
         var seg: Int
+        var isolated: Bool
     }
 
     private static let hm: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "ru_RU")
         f.dateFormat = "HH:mm"
+        return f
+    }()
+
+    private static let hms: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "ru_RU")
+        f.dateFormat = "HH:mm:ss"
         return f
     }()
 
@@ -48,6 +57,10 @@ struct LatencyChart: View {
                 if !model.pts.isEmpty {
                     Chart {
                         ForEach(model.pts) { p in
+                            if p.isolated {
+                                PointMark(x: .value("t", p.t), y: .value("ms", p.r))
+                                    .symbolSize(12).foregroundStyle(live ? Color.accent : Color.greyLine)
+                            }
                             if live {
                                 AreaMark(x: .value("t", p.t), yStart: .value("0", 0), yEnd: .value("ms", min(p.r, model.top)),
                                          series: .value("s", p.seg))
@@ -87,7 +100,7 @@ struct LatencyChart: View {
                             .fixedSize()
                             .offset(x: c.x, y: 2)
                     }
-                    if let last = model.pts.last {
+                    if showCurrent, let last = model.pts.last {
                         Circle().fill(Color.card).frame(width: 11, height: 11)
                             .overlay(Circle().fill(Color.accent).frame(width: 8, height: 8))
                             .offset(x: xOf(last.t) - 5.5, y: yOf(last.r) - 5.5)
@@ -96,7 +109,7 @@ struct LatencyChart: View {
 
                 // Times: start, (live) the change times, end.
                 ForEach(Array(model.ticks.enumerated()), id: \.offset) { _, tk in
-                    Text(Self.hm.string(from: tk.t))
+                    Text(model.timeFormat.string(from: tk.t))
                         .font(.system(size: 11))
                         .foregroundStyle(Color.ink2)
                         .monospacedDigit()
@@ -116,6 +129,7 @@ struct LatencyChart: View {
         var pts: [P] = []
         var t0 = Date()
         var t1 = Date()
+        var timeFormat: DateFormatter { t1.timeIntervalSince(t0) < 60 ? LatencyChart.hms : LatencyChart.hm }
         var top: Double = 120
         var grid: [Double] = [50, 100]
         var changes: [NetMark] = []
@@ -130,19 +144,19 @@ struct LatencyChart: View {
         // `now` can be stale for a frame when the app comes back to the foreground: never let the
         // time axis end before the newest sample, or the line runs past the plot.
         let newest = s.pts.last.map { Date(timeIntervalSince1970: Double($0.t) / 1000) } ?? m.t0
-        m.t1 = live ? max(now, newest, m.t0.addingTimeInterval(60)) : Date(timeIntervalSince1970: Double(max(s.endOrLast, s.start + 60_000)) / 1000)
-        // Split the line where samples are missing (> 10 s apart: disconnected / outage).
+        m.t1 = live ? max(now, newest, m.t0.addingTimeInterval(1)) : Date(timeIntervalSince1970: Double(max(s.endOrLast, s.start + 60_000)) / 1000)
+        // Split only at actual gaps, including those preserved after compaction.
         var seg = 0, prev: UInt64 = 0
         for (i, p) in s.pts.enumerated() {
-            if prev != 0 && p.t > prev + 10_000 { seg += 1 }
+            let split = i == 0 || p.startsSegment(after: prev)
+            if split { seg += 1 }
+            let isolated = split && (i + 1 == s.pts.count || s.pts[i + 1].startsSegment(after: p.t))
             prev = p.t
-            m.pts.append(P(id: i, t: Date(timeIntervalSince1970: Double(p.t) / 1000), r: Double(p.r), seg: seg))
+            m.pts.append(P(id: i, t: Date(timeIntervalSince1970: Double(p.t) / 1000), r: Double(p.r), seg: seg, isolated: isolated))
         }
-        // Scale: a round step so that the 98th percentile sits under the top grid line.
-        let sorted = m.pts.map(\.r).sorted()
-        let p98 = sorted.isEmpty ? 50 : sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.98))]
-        let steps: [Double] = [50, 100, 200, 500, 1000, 2000]
-        let step = steps.first { $0 * 2 >= p98 } ?? 5000
+        // Keep short spikes visible even if they occupy less than 2% of the session.
+        let peak = m.pts.lazy.map(\.r).max() ?? 0
+        let step = max(50, (peak / 100).rounded(.up) * 50)
         m.grid = [step, step * 2]
         m.top = step * 2 * 1.2
         // Changes (all segments after the first).
@@ -162,8 +176,9 @@ struct LatencyChart: View {
             var lx: CGFloat = 0
             for c in m.changes {
                 let cx = x(c.t)
-                let same = Self.hm.string(from: Date(timeIntervalSince1970: Double(c.t) / 1000)) == Self.hm.string(from: m.t1)
-                if cx - lx >= 44 && w - cx >= 44 && !same { m.ticks.append((Date(timeIntervalSince1970: Double(c.t) / 1000), 1)); lx = cx }
+                let same = m.timeFormat.string(from: Date(timeIntervalSince1970: Double(c.t) / 1000)) == m.timeFormat.string(from: m.t1)
+                let spacing: CGFloat = span < 60 ? 64 : 44
+                if cx - lx >= spacing && w - cx >= spacing && !same { m.ticks.append((Date(timeIntervalSince1970: Double(c.t) / 1000), 1)); lx = cx }
             }
         }
         m.ticks.append((m.t1, 2))

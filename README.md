@@ -1,163 +1,106 @@
+<p align="center"><img src="ios/App/Assets.xcassets/AppIcon.appiconset/icon-1024.png" width="88" alt="maski"></p>
+
 # maski
 
-**maski** is an L3 VPN over standard MASQUE: CONNECT-IP ([RFC 9484](https://www.rfc-editor.org/rfc/rfc9484)) over HTTP/3, with IP packets from a TUN device carried in QUIC DATAGRAMs. The core is written in Rust (quinn). There is a Linux server, a command-line client (Linux, macOS) and an iOS app.
+[Русская версия](README.ru.md) · [Quick start](#quick-start) · [iPhone](ios/README.md) · [Mac](ios/Mac/README.md) · [Measurements](#measurements)
 
-[Русская версия](README.ru.md)
+**maski is a self-hosted IPv4 VPN built for changing networks.** The Rust core carries packets from a TUN interface in QUIC DATAGRAMs using MASQUE [CONNECT-IP](https://www.rfc-editor.org/rfc/rfc9484) over HTTP/3. When the path changes, the client tries to move the existing connection to a fresh socket. If the connection has expired, it reconnects.
 
-It was built for personal use and for friends, so that the same tunnel works on a home line and on a phone in a mobile network where connectivity keeps dropping and changing. UDP/QUIC only, no TCP on the outside.
+| Component | Platform | Features |
+|---|---|---|
+| Server | Linux | Multiple users, fixed or pooled tunnel addresses, certificate pinning or a PEM chain |
+| CLI | Linux, macOS | Interface selection, fallback interfaces, a connection probe that runs without TUN privileges |
+| [iPhone app](ios/README.md) | iOS 26+ | On Demand, cellular fallback, QR import, local and custom route exclusions |
+| [Mac app](ios/Mac/README.md) | macOS 26+, Apple silicon | Menu bar controls, ordered network interfaces, per-app and subnet exclusions |
 
-> Status: a working personal project that is a few days old. It has had no security audit, and the configuration format and flags still change.
+Both apps have a Russian interface, Keychain profiles, a session journal and a latency chart. The outer connection requires UDP. Full-tunnel mode on Apple devices routes IPv6 into the tunnel and drops it unless an exclusion applies. This personal project has had no independent security audit.
 
-## What is different
+## Quick start
 
-- **Real L3.** The tunnel carries IP packets, not proxy streams. There is no userspace TCP stack inside; loss and congestion are handled by the applications' own TCP.
-- **Survives network changes.** The client notices a silent path within 0.7–1.5 s and moves to a new socket without a new handshake; the server holds traffic back while the client is silent. If Wi-Fi is up but not answering, the client moves to cellular and returns once Wi-Fi passes a check again.
-- **Fast reconnect.** When the connection does die, a new handshake starts every second on a fresh socket, and the first one to finish wins.
-- **Its own congestion control.** The window comes from the measured delivery rate and the minimum delay and does not react to random loss. The datagram queue is trimmed by waiting time (target 30 ms), so a weak uplink does not turn into seconds of latency.
-- **Gets past the first-packet filter.** On three mobile operators out of three, a new UDP flow is cut if its first packet looks "too random" and falls into a certain size (details below). maski picks an initial connection ID with few one-bits and sends a short dummy datagram first on every new socket.
-- **Small.** The tunnel extension on an iPhone takes 3.4–5.1 MB against an iOS limit of about 50 MB.
+Use a current stable Rust toolchain. Build on each host from the repository root. The same binary provides the server, client and probe.
 
-## What is included
+```bash
+cargo build --release --locked
+./target/release/maski --help
+```
 
-**Server** (Linux): several users, each with an optional fixed tunnel address; a self-signed certificate checked on the client by its SHA-256 fingerprint.
+### 1. Start a Linux server
 
-**CLI client** (Linux, macOS): binding to an interface and a fallback interface.
+Run in a root shell with TUN access. Allow inbound UDP 443. The first command block creates a **new** private directory outside the checkout and one user with a random password. Run it once.
 
-**iOS app** (iOS 26+, SwiftUI, Packet Tunnel). The interface is in Russian:
-- keep-connected (On Demand) and "cellular when Wi-Fi fails";
-- "Russian sites direct": 10,000 routes that bypass the tunnel, with the list built by a script from `geoip.dat`;
-- local network direct, custom subnets that bypass the tunnel, and auto-disconnect on chosen Wi-Fi networks;
-- a latency chart with network changes marked, and a journal and logs that survive the app being killed;
-- a profile is added by a `maski://add?…` link or a QR code.
+```bash
+umask 077
+mkdir -m 700 /etc/maski && secret=$(openssl rand -hex 24) && \
+  printf 'alice %s 10.90.0.2\n' "$secret" > /etc/maski/users
+unset secret
+```
 
-A macOS app is in progress and is not in this repository yet. There is no IPv6 inside the tunnel.
+Each line contains a username, password and optional fixed IPv4 address. Replace `vpn.example.com` with your server name.
+
+```bash
+./target/release/maski server --listen 0.0.0.0:443 --tun maski0 \
+  --addr 10.90.0.1/24 --users /etc/maski/users \
+  --cert-dir /etc/maski/cert --cert-name vpn.example.com
+```
+
+The first start creates a self-signed certificate. Send Alice her password and the 64-digit hexadecimal fingerprint from the `certificate sha256` log line through a trusted channel. Preserve the certificate directory, including `quic-keys`, across restarts. For an existing certificate use `--cert fullchain.pem --key privkey.pem`. The CLI supports `--pin webpki` with a trusted chain and matching SNI.
+
+**Internet access needs host configuration.** Enable IPv4 forwarding, allow forwarding in the firewall and configure a return route or masquerading for `10.90.0.0/24`. Apple clients use the advertised tunnel address for DNS. Run a DNS resolver reachable by VPN clients at `10.90.0.1` in this example. The server binary does not provide one.
+
+### 2. Connect from the CLI
+
+In Bash, replace the example IP and name, then enter the fingerprint and password. Run the client with permission to create a TUN interface and install routes.
+
+```bash
+read -r -p 'Server SHA-256: ' PIN
+read -r -s -p 'Password: ' MASKI_PASS
+printf '\n'
+MASKI_PASS="$MASKI_PASS" ./target/release/maski client \
+  --server 203.0.113.10:443 --sni vpn.example.com --pin "$PIN" --user alice
+unset MASKI_PASS
+```
+
+The default CLI route covers `10.90.0.0/24`. Try `ping 10.90.0.1` in another terminal. Configure additional routes separately. For a connection test without changing routes, see `./target/release/maski probe --help`.
+
+## Apple apps
+
+Use Xcode with the iOS and macOS 26 SDKs, [XcodeGen](https://github.com/yonaskolb/XcodeGen) and an Apple development team with Network Extensions, App Groups and Keychain sharing. In the public checkout replace `YOURTEAMID` and the `org.example` prefix throughout `ios/`, including Swift constants and build scripts. Keep the bundle, extension, group and Keychain identifiers consistent.
+
+```bash
+rustup target add aarch64-apple-ios aarch64-apple-darwin
+./tools/build-apple.sh
+./ios/build-mac.sh
+./ios/build.sh
+```
+
+The last two commands build the apps separately. Install with `./ios/build.sh "$DEVICE_UDID"` or `./ios/build-mac.sh --install`. The latter replaces the installed Mac app and can interrupt an active VPN. The iOS library targets physical devices. Import a [profile link or QR code](ios/README.md#profiles-and-the-link-format) with a certificate fingerprint. Anyone with the link can read its password.
+
+## Recovery and latency
+
+- **Adaptive ACK timing** is enabled by the Apple build script. The client allows more time for acknowledgements on a slow path. This can prevent an unnecessary move during a latency spike and delay detection of a genuine outage. Use `MASKI_ADAPTIVE_ACK=0 ./tools/build-apple.sh` for comparison. The CLI opts in with `cargo build --release --locked --features adaptive-ack`.
+- **Loss recovery** is optional. Enable `--arq` on the server and client, or enable «Повторная отправка» in the Apple profile with an ARQ-enabled server. Retransmissions have a byte budget. Leave this off for the first run.
+- **The chart shows observed QUIC RTT.** Each accepted sample appears once. After five seconds without a fresh reading the app shows its age and leaves a gap. On an idle connection the foreground iPhone chart can request a PING every two seconds. The Mac chart and background iPhone app use existing traffic. A Wi-Fi delay can raise RTT even when the server is healthy.
 
 ## Measurements
 
-Everything below is our own measurement from November 2026: the client is in Russia, the server is a VPS in Frankfurt. Operators are anonymized. Most rows have few runs (the count is given), so treat the numbers as an order of magnitude, not a benchmark.
+December 2026 Linux lab tests used short, paired runs. The recovery tests compared the earlier client with a build containing the recovery fixes and adaptive ACK timing. Other changes were included in that build.
 
-### Throughput
+| Scenario | Earlier client | Updated client |
+|---|---:|---:|
+| Unnecessary migrations as RTT rose from 700 to 3300 ms and returned | 3/3 runs | 0/3 runs |
+| Time to complete a GET after cutting outbound traffic on the old port at 250 ms RTT | 5.90–7.93 s | 4.05–4.30 s |
 
-One TCP stream inside the tunnel against the same stream without it, Mbit/s:
+A separate four-pair test used one TCP stream, a 500 Mbit/s limit, 25 ms RTT and adaptive timing off. Median download changed from 416 to 429 Mbit/s and upload from 422 to 428 Mbit/s. One updated download fell to 287 Mbit/s. The sample is too small to establish a speedup. See [November field measurements](BENCHMARKS.md) for Wi-Fi, LTE and handover results on earlier builds.
 
-| Line | Down, tunnel / bare | Up, tunnel / bare | Runs |
-|---|---|---|---|
-| Home wired line, Mac | 216–244 / 270–301 | 229–308 / — | 3 × 8 s |
-| LTE, operator A, modem | 53.5 / 58.8 | 16.5 / 13.3 | 1 |
-| LTE, operator B (roaming SIM, traffic exits through the operator's home network), modem | 37.6 / 47.5 | 10.9 / 13.3 | 1 |
-| LTE, operator C, modem | 52.9 / 53.3 | 15.0 / 15.0 | median of 3 pairs |
-| LTE, operator A, iPhone, upload only | — | ratio 1.16 | median of 5 pairs |
-
-- On iPhone Wi-Fi, download reaches about 200–250 Mbit/s. Upload through the tunnel tops out at 76–144 Mbit/s against 165–169 without it; the cause is not found yet.
-- One connection on operator C moved 1.92 GB in 9 minutes with no cut and no slowdown by volume.
-
-### Network changes and outages
-
-| What | Result | Runs |
-|---|---|---|
-| Modem: 25 switches LTE ↔ 3G and between bands, a new address every time | the tunnel came back together with the radio; an extra pause happened once, 1.1 s; a long TCP connection inside survived everything | 5 passes |
-| iPhone: Wi-Fi stopped answering, move to cellular | ping gap 1.5–1.9 s; iOS on its own took 6–8 s | 5 |
-| iPhone: cellular → Wi-Fi | no gap | 1 pass |
-| iPhone: 35 s without network, connection dead | back 0.78–0.84 s after the network returned | 2 |
-| Modem: radio off for 4 s | back 2.6–3.4 s after the radio returned | 6 |
-| Forced reconnect, three operators | 0.23–0.29 s | 3 each |
-| iPhone: connect | 0.42–0.54 s; with the Russian route list, first traffic after 1.4–1.5 s | 3–6 |
-| iPhone: screen locked for 5 minutes, cellular | the connection survived, about 15 KiB per minute each way | 2 |
-
-### The first-packet filter
-
-On all three operators a new UDP flow is cut after 2–3 packets if its first datagram has many one-bits in the first 16 bytes and, at the same time, its size falls into one of two ranges. In QUIC the first bytes are the header and a random connection ID, and quinn's first packet is 1400 bytes, so without a workaround part of the connections never come up.
-
-| First QUIC packet | Connections established |
-|---|---|
-| random connection ID, as in stock quinn | 8 of 12 (two operators) |
-| connection ID with many one-bits | 0 of 18 |
-| the same, with a short dummy datagram before it | 15 of 18 |
-| connection ID with few one-bits (maski's default) | 36 of 36 |
-
-The rest is the same on the three operators: the address is behind CGNAT, an idle NAT binding is alive at 120 s and gone by 240 s, and a long flow is not cut.
-
-## Comparison with xray MASQUE
-
-Xray-core 26.11.9, `masque` inbound and outbound, the same server and the same lines, 10 November 2026. The comparison is not rigorous: xray is a proxy, not an L3 tunnel; the runs were at different hours and mostly single; maski here is an early build from the same day.
-
-| | xray MASQUE | maski |
-|---|---|---|
-| Home line, one TCP stream | 26–31 Mbit/s | 216–244 Mbit/s |
-| The same through the server's second address (behind GRE) | 4–52 Mbit/s | 267–290 Mbit/s |
-| Home line, four streams in total | 120 Mbit/s | not measured |
-| LTE, operator A, one stream | 16.1 Mbit/s | 26.2 Mbit/s |
-| Network change on the modem: extra pause after the radio is back | 30.7–33.9 s in 5 of 7 cases | 0 s in 24 of 25, once 1.1 s |
-| The same with `quicParams` (`maxIdleTimeout` 4, `keepAlivePeriod` 2) | 0–1.4 s in 8 of 8 | — |
-| New connections under the first-packet filter, operator A | 20 of 20 | 36 of 36 on three operators |
-
-- In xray, per-stream speed is limited by the window of its userspace TCP stack and grows with the number of streams; in maski, TCP stays with the application.
-- By default an xray connection does not survive an address change and waits for its idle timeout; two client parameters fix that, as the table shows.
-- quic-go's first packet is 1350 bytes and falls outside the filter's size ranges, so xray gets through with no special measures.
-- **Interoperability:** the maski client connected to xray's `masque` inbound, and xray's `masque` outbound connected to the maski server. This was checked on an early build and not re-checked on the current one.
-
-## Build and run
-
-You need Rust. The server and the client are one binary:
+## Development
 
 ```bash
-cargo build --release
+cargo test --locked --all-features
+cargo test --locked --no-default-features --features ffi,adaptive-ack --lib
 ```
 
-**Server** (Linux, as root):
-
-```bash
-cat > users <<'EOF'
-# name   password   [fixed address]
-admin    s3cret     10.90.0.2
-friend   other-secret
-EOF
-
-maski server --listen 0.0.0.0:8445 --tun maski0 --addr 10.90.0.1/24 --mtu 1400 \
-  --users users --cert-dir cert
-```
-
-On start the server creates a certificate in `cert/` and logs a line `certificate sha256 …`; that is the fingerprint for the client. Internet access is set up separately: `net.ipv4.ip_forward=1` and masquerade for the tunnel subnet.
-
-Next to the certificate the server also keeps `cert/quic-keys` (the QUIC stateless-reset and connection-ID keys, mode 600). Keep it with the certificate: a restarted server then tells clients at once that their connection is gone, and they reconnect in about half a second instead of waiting for their 30 s idle timeout.
-
-**Client** (as root, it creates the TUN device):
-
-```bash
-MASKI_PASS=s3cret maski client --server 203.0.113.10:8445 --pin <sha256> --user admin \
-  --sni your.domain.example --interface en0
-```
-
-The client brings up the TUN device and one route into it (`--route`, the tunnel subnet by default). The rest of the traffic is sent into that interface with ordinary system routes; the iOS app does this itself.
-
-To test new connections without a TUN device and without root, see `maski probe --help`. All flags are in `maski server --help` and `maski client --help`.
-
-**SNI.** The TLS server name is visible on the wire. The defaults in the code are placeholders; set your own `--sni` and `--cert-name`, otherwise every installation looks the same.
-
-**iOS.** You need Xcode, [xcodegen](https://github.com/yonaskolb/XcodeGen) and your own Apple developer team: replace `YOURTEAMID` and the `org.example` prefix in `ios/project.yml`. Then run `tools/build-apple.sh` and `ios/build.sh <udid>`; details are in [`ios/README.md`](ios/README.md).
-
-## Layout
-
-| File | What is there |
-|---|---|
-| `src/proto.rs` | CONNECT-IP capsules and wire format |
-| `src/net.rs` | sockets, QUIC settings, the rate controller, the datagram queue |
-| `src/client.rs` | client: path watching, moves to a new socket, fallback interface, reconnect |
-| `src/server.rs`, `src/users.rs` | server, users and addresses |
-| `src/tls.rs` | certificate and fingerprint check |
-| `src/ffi.rs`, `include/maski.h` | C API for the tunnel extension |
-| `ios/` | the app and the Packet Tunnel extension |
-| `tools/ru_list.py` | builds and checks the Russian route list |
-| `vendor/h3` | [h3](https://github.com/hyperium/h3) with one change: the `:protocol` value `connect-ip` |
-
-## Known and not fixed
-
-- The Wi-Fi upload ceiling through the tunnel on iPhone.
-- After an outage, the first packet on a new socket is large and falls under the filter; only the dummy datagram protects it, and it misses about once in ten. The client then moves again.
-- On a slow line (delay of 400 ms and more), reconnecting takes 2–3 s.
-- iOS cannot exclude individual apps from the tunnel, only addresses and subnets.
-- The measurement scripts and the lab setup are not in this repository.
+The [client](src/client.rs), [server](src/server.rs) and [transport](src/net.rs) share the [CONNECT-IP implementation](src/proto.rs). [ARQ](src/arq.rs) handles optional retransmission. The [C API](include/maski.h) connects the core to the Apple extensions. Swift checks include [latency sampling](ios/Tests/LatencyTests.swift) and [tunnel address changes](ios/Tests/TunnelAddressTests.swift). Each file starts with its test command.
 
 ## License
 
-GNU AGPL version 3, see [LICENSE](LICENSE). `vendor/h3` is MIT, by the h3 authors (see `vendor/h3/LICENSE`).
+[GNU AGPL v3](LICENSE). Vendored dependencies include [h3](vendor/h3/LICENSE) under MIT and [quinn-proto](vendor/quinn-proto/MASKI-PATCH.md) under [MIT](vendor/quinn-proto/LICENSE-MIT) or [Apache 2.0](vendor/quinn-proto/LICENSE-APACHE).

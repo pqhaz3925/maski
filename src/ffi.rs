@@ -18,12 +18,17 @@ use serde::Deserialize;
 use crate::client::{self, ClientOpts, PacketOut};
 use crate::net::{DcidMode, QuicTuning};
 
+/// The tunnel is up: {"address","max_packet","attempts","connect_ms"} and "dns", the server's
+/// resolver, when the server names it (not from older servers, nor through a helper).
 pub const MASKI_EVENT_CONNECTED: i32 = 1;
 pub const MASKI_EVENT_FAILED: i32 = 2;
 pub const MASKI_EVENT_STOPPED: i32 = 3;
 /// The client moved the connection to another interface by itself (fallback / return):
 /// {"from","to","why","silent_ms"}, `why` = unreachable | silent | failed_return | probe | alt_gone.
 pub const MASKI_EVENT_PATH: i32 = 4;
+/// The server gave the tunnel another address on a reconnect: {"address"}. Apply it to the tunnel
+/// settings at once; packets from the old address are refused by the server.
+pub const MASKI_EVENT_ADDRESS: i32 = 5;
 
 /// Packets from the server: `count` packets, `pkts[i]` of `lens[i]` bytes, valid only during the
 /// call (copy them, e.g. into `NEPacketTunnelFlow.writePackets`).
@@ -68,6 +73,14 @@ pub struct MaskiStats {
     pub fb_probes: u64,
     pub fb_probe_fails: u64,
     pub on_alternate: bool,
+    // Packet accounting (docs/upload-loss.md).
+    /// IP packets handed to the library for sending.
+    pub pkts_in: u64,
+    /// Datagrams that found quinn's send queue full (quinn then drops its oldest queued ones).
+    pub queue_full: u64,
+    /// Accepted datagrams quinn's send queue evicted unsent, silently (its own count,
+    /// `ConnectionStats::datagram_send_dropped`; retransmit-queue drops are not in it).
+    pub queue_silent: u64,
 }
 
 /// Configuration (JSON). Defaults are the phone settings measured on the mobile network.
@@ -98,6 +111,10 @@ struct Config {
     /// See `ClientOpts::race_ms` (0 = off).
     #[serde(default = "d_race")]
     race_ms: u64,
+    /// Give up on the first connection after this many attempts (0 = never: `MASKI_EVENT_FAILED`
+    /// then only for a refusal by the server; the extension stays "connecting" meanwhile).
+    #[serde(default)]
+    first_attempts: u32,
     #[serde(default = "d_idle")]
     idle_timeout_ms: u64,
     #[serde(default = "d_mtu")]
@@ -118,12 +135,72 @@ struct Config {
     sockbuf: usize,
     #[serde(default = "d_dcid")]
     initial_dcid: String,
-    /// Open migration sockets with a short throw-away datagram (see `net::send_primer`).
+    /// Migration sockets: `true` = always send the short throw-away datagram first (the
+    /// behaviour before), `false` = never; absent = `primer_mode` (`net::PrimerMode`).
+    #[serde(default)]
+    primer: Option<bool>,
+    /// `always` | `auto` (default) | `never`; overrides `primer`.
+    #[serde(default)]
+    primer_mode: Option<String>,
+    /// UDP size of datagrams carrying an Initial (`net::INITIAL_PAD`; 0 = pad to `min_mtu`).
+    #[serde(default = "d_initial_pad")]
+    initial_pad: u16,
+    /// First packet after a move: a lone PING (`QuicTuning::lone_ping`).
     #[serde(default = "d_true")]
-    primer: bool,
-    /// MTU of the inner packets (TUN mode only: the utun device's MTU).
+    lone_ping: bool,
+    /// See `QuicTuning::keepalive_jitter`.
+    #[serde(default = "d_ka_jitter")]
+    keepalive_jitter: f32,
+    /// MTU of the inner packets (TUN mode only: the utun device's MTU). With `arq` set it 4 bytes
+    /// lower than without (1356 at `min_mtu` 1400), here and on the utun the app configures:
+    /// a full-size packet must fit one datagram with the arq number, else it goes unnumbered.
     #[serde(default = "d_tun_mtu")]
     tun_mtu: u16,
+    /// In-tunnel loss recovery (`src/arq.rs`), used when the server runs with it too. Off by
+    /// default; the parameters below are the CLI's `--arq-*` defaults.
+    #[serde(default)]
+    arq: bool,
+    #[serde(default = "d_arq_tries")]
+    arq_tries: u8,
+    #[serde(default = "d_arq_max_age")]
+    arq_max_age_ms: u64,
+    /// 0 = adaptive.
+    #[serde(default)]
+    arq_hold_ms: u64,
+    #[serde(default = "d_arq_hold_max")]
+    arq_hold_max_ms: u64,
+    /// Reorder buffer per connection (KB); keep it small in the iOS extension (memory limit).
+    #[serde(default = "d_arq_buf_kb")]
+    arq_buf_kb: usize,
+    /// Log the library's STATS line (incl. arq counters) every N seconds; 0 = never (default).
+    #[serde(default)]
+    stats_secs: u64,
+    /// tokio worker threads: 0 (default) = one single-threaded runtime, as always in the iOS
+    /// extension; N > 0 = a multi-threaded runtime with N workers, as the CLI (default 4 there).
+    /// One thread caps the upload at ~415-450 Mbit/s on an M-series Mac (one core at 97-100 %).
+    #[serde(default)]
+    threads: usize,
+    /// Retransmit budget (share of the numbered bytes sent; 0 = no limit), as `--arq-retx-share`.
+    #[serde(default = "d_arq_retx_share")]
+    arq_retx_share: f32,
+    /// fd mode: SO_RCVBUF of the utun descriptor (bytes, 0 = leave the system's); see
+    /// `tunio::from_fd`. Packets to the server wait there while the library is busy.
+    #[serde(default)]
+    tun_rcvbuf: usize,
+    /// fd mode: read the utun on a dedicated OS thread (blocking read / poll) instead of the
+    /// `pump_tun` task, so reading never waits behind quinn's connection lock or the runtime.
+    #[serde(default)]
+    tun_reader: bool,
+    /// QUIC segmentation offload: 0 (default) = one UDP datagram per send call, as always; 1 =
+    /// batches (on Apple `sendmsg_x`, up to 10 datagrams per call; see Cargo.toml).
+    #[serde(default)]
+    gso: u8,
+    /// Shuttle mode (macOS prototype): a unix stream socket of a helper process (`maski client
+    /// --pkt-sock`) that holds the whole client. The extension then runs no QUIC at all: it moves
+    /// packets between the utun and the helper in batches (frames: u16 length, IP packet). Empty
+    /// (default) = the client runs here, as always.
+    #[serde(default)]
+    helper_sock: String,
 }
 
 fn d_sni() -> String { "www.example.com".into() }
@@ -137,17 +214,37 @@ fn d_race() -> u64 { 5000 }
 fn d_idle() -> u64 { 30000 }
 fn d_mtu() -> u16 { 1400 }
 fn d_mtu_upper() -> u16 { 1432 }
+/// The pacing as before `docs/throughput.md` (quinn's pacer at 1.25 x window / RTT), as the CLI's
+/// `rate`; `"rate:2:2.5:1:10:1.25"` in the config selects the new pacing with the policed cap.
 fn d_cc() -> String { "rate".into() }
+fn d_arq_tries() -> u8 { 2 }
+fn d_arq_max_age() -> u64 { 500 }
+fn d_arq_hold_max() -> u64 { 400 }
+fn d_arq_buf_kb() -> usize { 4096 }
+fn d_arq_retx_share() -> f32 { crate::arq::DEFAULT_RETX_SHARE }
 fn d_queue_ms() -> u64 { 30 }
 fn d_dgram_rcvbuf() -> usize { 1024 * 1024 }
-fn d_dgram_sndbuf() -> usize { 512 * 1024 }
+/// 4 MB, not 512 KB: at 100-200 Mbit/s 512 KB is 20-40 ms of queue, below the gate's 30 ms CoDel
+/// target, so the byte cap bound first and quinn dropped the oldest datagrams in bursts, silently
+/// (docs/upload-loss.md). The gate (`queue_ms`, 300 ms hard limit) bounds the delay; this only
+/// caps memory.
+fn d_dgram_sndbuf() -> usize { 4 * 1024 * 1024 }
 fn d_sockbuf() -> usize { 2 * 1024 * 1024 }
-fn d_dcid() -> String { "low".into() }
+fn d_dcid() -> String { "random8".into() }
+fn d_initial_pad() -> u16 { crate::net::INITIAL_PAD }
+fn d_ka_jitter() -> f32 { 0.2 }
 fn d_tun_mtu() -> u16 { 1360 }
 fn d_true() -> bool { true }
 
+/// The client options of a C API configuration: for the helper process, which receives the
+/// extension's configuration and runs the client in its place (`maski helper`).
+pub fn client_opts_from_json(json: &str) -> anyhow::Result<ClientOpts> {
+    Ok(serde_json::from_str::<Config>(json)?.opts()?.0)
+}
+
 impl Config {
-    fn opts(self) -> anyhow::Result<(ClientOpts, u16)> {
+    fn opts(self) -> anyhow::Result<(ClientOpts, u16, usize, usize, bool, String)> {
+        let helper_sock = self.helper_sock.clone();
         let tuning = QuicTuning {
             cc: self.cc,
             initial_mtu: self.initial_mtu,
@@ -158,11 +255,29 @@ impl Config {
             sockbuf: self.sockbuf,
             keepalive_ms: self.keepalive_ms,
             idle_timeout_ms: self.idle_timeout_ms,
-            gso: false,
+            gso: self.gso != 0,
             ack_threshold: None,
             initial_rtt_ms: 333,
             dcid: self.initial_dcid.parse::<DcidMode>()?,
             queue_ms: self.queue_ms,
+            initial_pad: self.initial_pad,
+            lone_ping: self.lone_ping,
+            keepalive_jitter: self.keepalive_jitter,
+            arq: self.arq.then(|| crate::arq::ArqCfg {
+                tries: self.arq_tries,
+                max_age: std::time::Duration::from_millis(self.arq_max_age_ms),
+                hold_fixed: (self.arq_hold_ms > 0).then(|| std::time::Duration::from_millis(self.arq_hold_ms)),
+                hold_max: std::time::Duration::from_millis(self.arq_hold_max_ms),
+                buf_bytes: self.arq_buf_kb * 1024,
+                retx_share: self.arq_retx_share,
+                ..Default::default()
+            }),
+        };
+        let primer = match (&self.primer_mode, self.primer) {
+            (Some(m), _) => m.parse::<crate::net::PrimerMode>()?,
+            (None, Some(true)) => crate::net::PrimerMode::Always,
+            (None, Some(false)) => crate::net::PrimerMode::Never,
+            (None, None) => crate::net::PrimerMode::Auto,
         };
         Ok((ClientOpts {
             server: self.server.parse()?,
@@ -174,16 +289,16 @@ impl Config {
             path: self.path,
             tuning,
             dead_ms: self.dead_ms,
-            stats_secs: 0,
+            stats_secs: self.stats_secs,
             send_wait: false,
             recover: self.recover,
             attempt_ms: self.attempt_ms,
             remigrate_ms: self.remigrate_ms,
-            first_attempts: 30,
-            primer: self.primer,
+            first_attempts: self.first_attempts,
+            primer,
             alternates: vec![],
             race_ms: self.race_ms,
-        }, self.tun_mtu))
+        }, self.tun_mtu, self.threads, self.tun_rcvbuf, self.tun_reader, helper_sock))
     }
 }
 
@@ -203,6 +318,9 @@ impl Ctx {
 /// Opaque handle returned by `maski_start`.
 pub struct MaskiHandle {
     client: Arc<Mutex<Option<client::Handle>>>,
+    /// The same client while its first connection is under way (`client` is still empty, so
+    /// packets, stats and alternates are ignored): only `maski_network_changed` uses it.
+    starting: Arc<Mutex<Option<client::Handle>>>,
     stop: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
@@ -241,26 +359,74 @@ fn json_str(s: &str) -> String {
 pub unsafe extern "C" fn maski_start(config_json: *const c_char, tun_fd: i32, packets: MaskiPacketsFn, events: MaskiEventFn,
     ctx: *mut c_void) -> *mut MaskiHandle {
     let ctx = Ctx(ctx);
+    let cfg_json: String = (!config_json.is_null())
+        .then(|| unsafe { CStr::from_ptr(config_json) }.to_str().ok())
+        .flatten()
+        .unwrap_or("")
+        .to_string();
     let cfg = (!config_json.is_null())
         .then(|| unsafe { CStr::from_ptr(config_json) }.to_str().ok())
         .flatten()
         .ok_or_else(|| anyhow::anyhow!("config is not UTF-8"))
         .and_then(|s| Ok(serde_json::from_str::<Config>(s)?))
         .and_then(Config::opts);
-    let (opts, tun_mtu) = match cfg {
+    let (opts, tun_mtu, threads, tun_rcvbuf, tun_reader, helper_sock) = match cfg {
         Ok(x) => x,
         Err(e) => {
             emit(events, ctx, MASKI_EVENT_FAILED, format!("{{\"error\":{}}}", json_str(&format!("{e:#}"))));
             return std::ptr::null_mut();
         }
     };
+    // The dedicated-reader mode is the fast data path: its threads also ask for the top QoS class.
+    let data_qos = tun_reader;
+    #[cfg(target_os = "macos")]
+    if data_qos {
+        let (was, kr) = foreground_role();
+        tracing::info!("task role {was} -> foreground: kern_return {kr}");
+    }
     let client: Arc<Mutex<Option<client::Handle>>> = Arc::new(Mutex::new(None));
+    let starting: Arc<Mutex<Option<client::Handle>>> = Arc::new(Mutex::new(None));
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    // A helper process (`maski helper`) listening on `helper_sock` runs the client in our place;
+    // nobody there = the client runs here, as always.
+    let helper = (!helper_sock.is_empty() && tun_fd >= 0)
+        .then(|| HelperStream::connect(&helper_sock).ok())
+        .flatten();
+    if !helper_sock.is_empty() && helper.is_none() {
+        tracing::info!("no helper at {helper_sock}: the client runs in the extension");
+    }
+    if let Some(stream) = helper {
+        let thread = std::thread::Builder::new().name("maski".into()).spawn(move || {
+            let ctx = ctx;
+            match shuttle(stream, &cfg_json, tun_fd, stop_rx, |addr, max_packet, ms| {
+                emit(events, ctx, MASKI_EVENT_CONNECTED, format!("{{\"address\":\"{addr}\",\"max_packet\":{max_packet},\"attempts\":1,\"connect_ms\":{ms}}}"));
+            }) {
+                Ok(()) => {}
+                Err(e) => emit(events, ctx, MASKI_EVENT_FAILED, format!("{{\"error\":{}}}", json_str(&format!("helper: {e:#}")))),
+            }
+            emit(events, ctx, MASKI_EVENT_STOPPED, "{}".into());
+        });
+        return match thread {
+            Ok(t) => Box::into_raw(Box::new(MaskiHandle { client, starting, stop: Mutex::new(Some(stop_tx)), thread: Mutex::new(Some(t)) })),
+            Err(e) => {
+                emit(events, ctx, MASKI_EVENT_FAILED, format!("{{\"error\":{}}}", json_str(&e.to_string())));
+                std::ptr::null_mut()
+            }
+        };
+    }
     let slot = client.clone();
     let slot2 = client.clone();
+    let (early, early2) = (starting.clone(), starting.clone());
     let thread = std::thread::Builder::new().name("maski".into()).stack_size(512 * 1024).spawn(move || {
         let ctx = ctx;
-        let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        if data_qos { data_thread_qos(); }
+        let built = if threads == 0 {
+            tokio::runtime::Builder::new_current_thread().enable_all().build()
+        } else {
+            tokio::runtime::Builder::new_multi_thread().worker_threads(threads).thread_name("maski-rt")
+                .on_thread_start(move || if data_qos { data_thread_qos() }).enable_all().build()
+        };
+        let rt = match built {
             Ok(rt) => rt,
             Err(e) => {
                 emit(events, ctx, MASKI_EVENT_FAILED, format!("{{\"error\":{}}}", json_str(&e.to_string())));
@@ -270,7 +436,7 @@ pub unsafe extern "C" fn maski_start(config_json: *const c_char, tun_fd: i32, pa
         rt.block_on(async move {
             let mut stop_rx = stop_rx;
             let h = tokio::select! {
-                r = client::start(opts) => match r {
+                r = client::start_with(opts, |h| *early.lock().unwrap() = Some(h.clone())) => match r {
                     Ok(h) => h,
                     Err(e) => {
                         emit(events, ctx, MASKI_EVENT_FAILED, format!("{{\"error\":{}}}", json_str(&format!("{e:#}"))));
@@ -280,11 +446,16 @@ pub unsafe extern "C" fn maski_start(config_json: *const c_char, tun_fd: i32, pa
                 _ = &mut stop_rx => return,
             };
             if tun_fd >= 0 {
-                match crate::tunio::from_fd(tun_fd, tun_mtu) {
+                match crate::tunio::from_fd(tun_fd, tun_mtu, tun_rcvbuf) {
                     Ok(dev) => {
                         let dev = Arc::new(dev);
-                        h.set_output(Some(PacketOut::Tun(dev.clone())));
-                        tokio::spawn(client::pump_tun(h.clone(), dev));
+                        let writer = if tun_reader { spawn_tun_writer(tun_fd, h.out_counters()) } else { None };
+                        h.set_output(Some(writer.unwrap_or_else(|| PacketOut::Tun(dev.clone()))));
+                        if tun_reader {
+                            spawn_tun_reader(h.clone(), tun_fd);
+                        } else {
+                            tokio::spawn(client::pump_tun(h.clone(), dev));
+                        }
                     }
                     Err(e) => {
                         h.stop();
@@ -300,9 +471,11 @@ pub unsafe extern "C" fn maski_start(config_json: *const c_char, tun_fd: i32, pa
                 }))));
             }
             h.set_event_sink(Some(Arc::new(move |json: String| emit(events, ctx, MASKI_EVENT_PATH, json))));
+            h.set_addr_sink(Some(Arc::new(move |ip| emit(events, ctx, MASKI_EVENT_ADDRESS, format!("{{\"address\":\"{ip}\"}}")))));
             *slot.lock().unwrap() = Some(h.clone());
             let (attempts, ms) = h.first_connect();
-            emit(events, ctx, MASKI_EVENT_CONNECTED, format!("{{\"address\":\"{}\",\"max_packet\":{},\"attempts\":{attempts},\"connect_ms\":{ms}}}",
+            let dns = h.dns().map(|d| format!(",\"dns\":\"{d}\"")).unwrap_or_default();
+            emit(events, ctx, MASKI_EVENT_CONNECTED, format!("{{\"address\":\"{}\",\"max_packet\":{},\"attempts\":{attempts},\"connect_ms\":{ms}{dns}}}",
                 h.addr(), h.max_packet().unwrap_or(0)));
             let _ = stop_rx.await;
             h.stop();
@@ -310,11 +483,12 @@ pub unsafe extern "C" fn maski_start(config_json: *const c_char, tun_fd: i32, pa
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         });
         *slot2.lock().unwrap() = None;
+        *early2.lock().unwrap() = None;
         drop(rt);
         emit(events, ctx, MASKI_EVENT_STOPPED, "{}".into());
     });
     match thread {
-        Ok(t) => Box::into_raw(Box::new(MaskiHandle { client, stop: Mutex::new(Some(stop_tx)), thread: Mutex::new(Some(t)) })),
+        Ok(t) => Box::into_raw(Box::new(MaskiHandle { client, starting, stop: Mutex::new(Some(stop_tx)), thread: Mutex::new(Some(t)) })),
         Err(e) => {
             emit(events, ctx, MASKI_EVENT_FAILED, format!("{{\"error\":{}}}", json_str(&e.to_string())));
             std::ptr::null_mut()
@@ -348,15 +522,40 @@ pub unsafe extern "C" fn maski_send_packets(h: *const MaskiHandle, pkts: *const 
     .unwrap_or(0)
 }
 
+/// Request one idle-path latency measurement for the visible iPhone chart.
+///
+/// # Safety
+/// `h` must be NULL or a live handle returned by `maski_start`.
+#[no_mangle]
+pub unsafe extern "C" fn maski_request_rtt(h: *const MaskiHandle) {
+    with_client(h, client::Handle::request_rtt);
+}
+
+/// Report a provider wake to the running client's path detector.
+///
+/// # Safety
+/// `h` must be NULL or a live handle returned by `maski_start`.
+#[no_mangle]
+pub unsafe extern "C" fn maski_provider_woke(h: *const MaskiHandle) {
+    with_client(h, client::Handle::provider_woke);
+}
+
 /// The network path changed (NWPathMonitor): move to a fresh socket pinned to `interface`
-/// (NULL = keep the current pin, "" = unpinned) and restart path-failure detection.
+/// (NULL = keep the current pin, "" = unpinned) and restart path-failure detection. Before
+/// MASKI_EVENT_CONNECTED: the next connection attempts, starting at once, bind `interface`.
 ///
 /// # Safety
 /// `interface` must be NULL or a valid NUL-terminated string.
 #[no_mangle]
 pub unsafe extern "C" fn maski_network_changed(h: *const MaskiHandle, interface: *const c_char) {
     let iface = (!interface.is_null()).then(|| unsafe { CStr::from_ptr(interface) }.to_string_lossy().into_owned());
-    with_client(h, |c| c.network_changed(iface.as_deref()));
+    let Some(m) = (unsafe { h.as_ref() }) else { return };
+    // `client` is filled only after the first connection; until then the change goes to the
+    // connecting client (the first connect retries without end by default).
+    let c = m.client.lock().unwrap().clone().or_else(|| m.starting.lock().unwrap().clone());
+    if let Some(c) = c {
+        c.network_changed(iface.as_deref());
+    }
 }
 
 /// Other usable interfaces to fall back to when the pinned one is dead, comma-separated
@@ -390,9 +589,38 @@ pub unsafe extern "C" fn maski_test_blackhole(h: *const MaskiHandle, interface: 
 /// `out` must be valid for writes.
 #[no_mangle]
 pub unsafe extern "C" fn maski_stats(h: *const MaskiHandle, out: *mut MaskiStats) -> bool {
+    unsafe { maski_stats_with_rtt(h, out, std::ptr::null_mut()) }
+}
+
+/// Single observation for the UI. A zero stamp means there is no measurement.
+#[repr(C)]
+#[derive(Default)]
+pub struct MaskiRttSample {
+    /// Opaque monotonic timestamp, stable across polls of the same sample.
+    pub stamp_us: u64,
+    pub age_ms: u64,
+    pub value_us: u64,
+}
+
+/// Read counters and the latest RTT observation from one snapshot. Keeps the
+/// size and meaning of the original MaskiStats unchanged.
+///
+/// # Safety
+/// `out` and the optional non-null `sample` must be distinct and writable.
+#[no_mangle]
+pub unsafe extern "C" fn maski_stats_with_rtt(
+    h: *const MaskiHandle, out: *mut MaskiStats, sample: *mut MaskiRttSample,
+) -> bool {
     let Some(out) = (unsafe { out.as_mut() }) else { return false };
     with_client(h, |c| {
         let s = c.stats();
+        if let Some(sample) = unsafe { sample.as_mut() } {
+            *sample = s.last_rtt_sample.map_or_else(MaskiRttSample::default, |(at, value)| MaskiRttSample {
+                stamp_us: crate::net::mono_us(at),
+                age_ms: at.elapsed().as_millis() as u64,
+                value_us: value.as_micros() as u64,
+            });
+        }
         *out = MaskiStats {
             connected: s.connected, generation: s.gen, tx_packets: s.tx_pkts, tx_bytes: s.tx_bytes, rx_packets: s.rx_pkts,
             rx_bytes: s.rx_bytes, migrations: s.migrations, reconnects: s.reconnects, dropped: s.dropped, too_large: s.too_large,
@@ -400,7 +628,7 @@ pub unsafe extern "C" fn maski_stats(h: *const MaskiHandle, out: *mut MaskiStats
             udp_rx_bytes: s.udp_rx_bytes, silent_ms: s.silent_ms, sent_packets: s.sent_pkts, sock_nobufs: s.sock_nobufs,
             sock_errors: s.sock_errors, sock_blocked: s.sock_blocked, queue_drops: s.queue_drops, bw_bps: s.bw_bps,
             cwnd: s.cwnd, fallbacks: s.fallbacks, fb_returns: s.returns, fb_probes: s.probes, fb_probe_fails: s.probe_fails,
-            on_alternate: s.on_alternate,
+            on_alternate: s.on_alternate, pkts_in: s.pkts_in, queue_full: s.queue_full, queue_silent: s.queue_silent,
         };
         true
     })
@@ -458,4 +686,456 @@ pub extern "C" fn maski_set_log(cb: MaskiLogFn, level: i32) {
         .with_max_level(max)
         .with_writer(move || LogWriter(cb, level))
         .try_init();
+}
+
+
+/// `tun_reader`: utun -> server on its own OS thread. The utun descriptor (non-blocking, 4-byte
+/// protocol family header in front of each packet) is read until EAGAIN, then polled. Ends when
+/// the client is stopped or the descriptor fails (NE closes it on stop).
+/// Apple: the data path's threads ask for the user-interactive QoS class (an extension's threads
+/// otherwise run at the default class). No-op elsewhere. It does not move them off the efficiency
+/// cores on macOS: neither this, nor the foreground task role, nor a real-time policy did
+/// (2026-11-13, M4: 2.65 GHz either way) - see docs/throughput.md.
+fn data_thread_qos() {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
+    }
+}
+
+
+/// macOS: ask for the foreground-application task role (a tunnel extension starts as
+/// TASK_DEFAULT_APPLICATION). Part of the configuration that measured 505 / 512 Mbit/s up; on its
+/// own it did not move the threads off the efficiency cores. Returns (role before, result).
+#[cfg(target_os = "macos")]
+fn foreground_role() -> (i32, i32) {
+    extern "C" {
+        fn task_policy_set(task: libc::mach_port_t, flavor: u32, info: *const i32, count: u32) -> i32;
+        fn task_policy_get(task: libc::mach_port_t, flavor: u32, info: *mut i32, count: *mut u32, get_default: *mut u32) -> i32;
+    }
+    const TASK_CATEGORY_POLICY: u32 = 1;
+    const TASK_FOREGROUND_APPLICATION: i32 = 1;
+    unsafe {
+        let me = libc::mach_task_self();
+        let (mut role, mut count, mut dflt) = (-99i32, 1u32, 0u32);
+        task_policy_get(me, TASK_CATEGORY_POLICY, &mut role, &mut count, &mut dflt);
+        let kr = task_policy_set(me, TASK_CATEGORY_POLICY, &TASK_FOREGROUND_APPLICATION, 1);
+        (role, kr)
+    }
+}
+
+/// The connection to the helper: a unix stream socket (a path) or loopback TCP ("tcp:127.0.0.1:N").
+/// A helper started by launchd cannot create a socket in the app's group container unless it is
+/// signed for the group, so the installed form uses TCP.
+enum HelperStream {
+    Unix(std::os::unix::net::UnixStream),
+    Tcp(std::net::TcpStream),
+}
+
+impl HelperStream {
+    fn connect(target: &str) -> std::io::Result<Self> {
+        match target.strip_prefix("tcp:") {
+            Some(addr) => {
+                let a: std::net::SocketAddr = addr.parse().map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+                let s = std::net::TcpStream::connect_timeout(&a, std::time::Duration::from_millis(300))?;
+                let _ = s.set_nodelay(true);
+                Ok(Self::Tcp(s))
+            }
+            None => Ok(Self::Unix(std::os::unix::net::UnixStream::connect(target)?)),
+        }
+    }
+    fn try_clone(&self) -> std::io::Result<Self> {
+        Ok(match self { Self::Unix(s) => Self::Unix(s.try_clone()?), Self::Tcp(s) => Self::Tcp(s.try_clone()?) })
+    }
+    fn shutdown(&self) {
+        let _ = match self { Self::Unix(s) => s.shutdown(std::net::Shutdown::Both), Self::Tcp(s) => s.shutdown(std::net::Shutdown::Both) };
+    }
+    fn fd(&self) -> i32 {
+        use std::os::fd::AsRawFd;
+        match self { Self::Unix(s) => s.as_raw_fd(), Self::Tcp(s) => s.as_raw_fd() }
+    }
+}
+
+impl std::io::Read for HelperStream {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        match self { Self::Unix(s) => s.read(b), Self::Tcp(s) => s.read(b) }
+    }
+}
+
+impl std::io::Write for HelperStream {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        match self { Self::Unix(s) => s.write(b), Self::Tcp(s) => s.write(b) }
+    }
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+
+/// Shuttle mode (`helper_sock`): send the helper our configuration (0xFFFE, u32 length, JSON), wait
+/// for its answer once its client is connected (0xFFFF, 4 address bytes, u16 max packet; or 0xFFFD,
+/// u16 length, an error text), then move packets both ways (frames: u16 length, IP packet) until
+/// `stop` or until the helper goes away. utun framing is 4 bytes of address family per packet.
+fn shuttle(mut stream: HelperStream, cfg_json: &str, fd: i32, stop: tokio::sync::oneshot::Receiver<()>,
+    connected: impl FnOnce(std::net::Ipv4Addr, u16, u128)) -> anyhow::Result<()> {
+    use std::io::{Read, Write};
+    let t0 = std::time::Instant::now();
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // `maski_stop`: unblock whatever is reading or writing the socket.
+    {
+        let (s2, d2, st2) = (stream.try_clone()?, done.clone(), stopped.clone());
+        std::thread::Builder::new().name("maski-shstop".into()).spawn(move || {
+            let _ = stop.blocking_recv();
+            st2.store(true, std::sync::atomic::Ordering::Relaxed);
+            d2.store(true, std::sync::atomic::Ordering::Relaxed);
+            s2.shutdown();
+        })?;
+    }
+    // A unix stream socket starts with 8 KB buffers: a 60 KB batch then blocks the reader thread
+    // for several context switches while the utun's queue overflows.
+    {
+        let v: libc::c_int = 4 << 20;
+        for opt in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+            unsafe { libc::setsockopt(stream.fd(), libc::SOL_SOCKET, opt, (&v as *const libc::c_int).cast(), 4) };
+        }
+    }
+    // The utun's own receive buffer (512 KB by default, ~370 packets): the system hands over a
+    // burst of several TSO chunks faster than anything can read it. With the reader doing nothing
+    // but reading, a larger buffer only absorbs bursts (it made things worse when the reader was
+    // the bottleneck and the buffer held a standing queue).
+    {
+        let v: libc::c_int = 4 << 20;
+        unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, (&v as *const libc::c_int).cast(), 4) };
+    }
+    let mut req = vec![0xff, 0xfe];
+    req.extend_from_slice(&(cfg_json.len() as u32).to_be_bytes());
+    req.extend_from_slice(cfg_json.as_bytes());
+    let hello = (|| -> anyhow::Result<[u8; 6]> {
+        stream.write_all(&req)?;
+        let mut tag = [0u8; 2];
+        stream.read_exact(&mut tag)?;
+        if tag == [0xff, 0xfd] {
+            let mut l = [0u8; 2];
+            stream.read_exact(&mut l)?;
+            let mut m = vec![0u8; u16::from_be_bytes(l) as usize];
+            stream.read_exact(&mut m)?;
+            anyhow::bail!("{}", String::from_utf8_lossy(&m));
+        }
+        anyhow::ensure!(tag == [0xff, 0xff], "unexpected answer");
+        let mut h = [0u8; 6];
+        stream.read_exact(&mut h)?;
+        Ok(h)
+    })();
+    let hello = match hello {
+        Ok(h) => h,
+        Err(_) if stopped.load(std::sync::atomic::Ordering::Relaxed) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let addr = std::net::Ipv4Addr::new(hello[0], hello[1], hello[2], hello[3]);
+    connected(addr, u16::from_be_bytes([hello[4], hello[5]]), t0.elapsed().as_millis());
+    tracing::info!("shuttle: the client runs in the helper, address {addr}");
+    // utun -> helper
+    let (mut up, d2) = (stream.try_clone()?, done.clone());
+    let t_up = std::thread::Builder::new().name("maski-shup".into()).spawn(move || {
+        data_thread_qos();
+        let mut batch: Vec<u8> = Vec::with_capacity(128 * 1024);
+        let mut one = [0u8; 2052];
+        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        while !d2.load(std::sync::atomic::Ordering::Relaxed) {
+            let r = unsafe { libc::read(fd, one.as_mut_ptr() as *mut c_void, one.len()) };
+            if r > 4 {
+                let n = r as usize - 4;
+                batch.extend_from_slice(&(n as u16).to_be_bytes());
+                batch.extend_from_slice(&one[4..4 + n]);
+                if batch.len() < 60 * 1024 { continue; }
+            }
+            if !batch.is_empty() {
+                if up.write_all(&batch).is_err() { break; }
+                batch.clear();
+                continue;
+            }
+            if r == 0 { break; }
+            let e = std::io::Error::last_os_error();
+            match e.kind() {
+                std::io::ErrorKind::Interrupted => {}
+                std::io::ErrorKind::WouldBlock => {
+                    pfd.revents = 0;
+                    unsafe { libc::poll(&mut pfd, 1, 300) };
+                }
+                _ => { tracing::info!("shuttle: utun read: {e}"); break; }
+            }
+        }
+        d2.store(true, std::sync::atomic::Ordering::Relaxed);
+        up.shutdown();
+    })?;
+    // helper -> utun
+    let (mut down, d3) = (stream.try_clone()?, done.clone());
+    let t_down = std::thread::Builder::new().name("maski-shdn".into()).spawn(move || {
+        data_thread_qos();
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut have = 0usize;
+        loop {
+            let n = match down.read(&mut buf[have..]) { Ok(0) | Err(_) => break, Ok(n) => n };
+            have += n;
+            let mut off = 0;
+            while have - off >= 2 {
+                let len = u16::from_be_bytes([buf[off], buf[off + 1]]) as usize;
+                if len == 0 || len > 2000 { off = have; break; }
+                if have - off - 2 < len { break; }
+                let p = &buf[off + 2..off + 2 + len];
+                let af = if p[0] >> 4 == 6 { libc::AF_INET6 } else { libc::AF_INET } as u8;
+                let hdr = [0u8, 0, 0, af];
+                let iov = [
+                    libc::iovec { iov_base: hdr.as_ptr() as *mut c_void, iov_len: 4 },
+                    libc::iovec { iov_base: p.as_ptr() as *mut c_void, iov_len: len },
+                ];
+                unsafe { libc::writev(fd, iov.as_ptr(), 2) };
+                off += 2 + len;
+            }
+            buf.copy_within(off..have, 0);
+            have -= off;
+        }
+        d3.store(true, std::sync::atomic::Ordering::Relaxed);
+        down.shutdown();
+    })?;
+    let _ = t_down.join();
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    stream.shutdown();
+    let _ = t_up.join();
+    tracing::info!("shuttle: ends");
+    anyhow::ensure!(stopped.load(std::sync::atomic::Ordering::Relaxed), "the helper went away");
+    Ok(())
+}
+
+/// `tun_reader`: the other direction. Packets from the server are written to the utun by a thread
+/// of its own (one write call per packet, ~7 us each on the efficiency cores): with the single
+/// runtime thread doing the receiving, the decryption and these writes, the download fell from
+/// ~490 to 340-420 Mbit/s. The runtime hands over whole batches; a full queue drops the batch.
+/// Counted in `out`: each write as it returns, a dropped batch as `drops`.
+const TUN_WRITER_QUEUE: usize = 256;
+
+fn spawn_tun_writer(fd: i32, out: Arc<client::OutCounters>) -> Option<PacketOut> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let out2 = out.clone();
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(TUN_WRITER_QUEUE);
+    let r = std::thread::Builder::new().name("maski-tunwr".into()).spawn(move || {
+        data_thread_qos();
+        for batch in rx {
+            let mut ok = 0u64;
+            let mut i = 0;
+            while i + 2 <= batch.len() {
+                let n = u16::from_be_bytes([batch[i], batch[i + 1]]) as usize;
+                i += 2;
+                if n == 0 || i + n > batch.len() { break; }
+                let p = &batch[i..i + n];
+                i += n;
+                // utun framing: 4 bytes of address family in network order, then the IP packet.
+                let af = if p[0] >> 4 == 6 { libc::AF_INET6 } else { libc::AF_INET } as u8;
+                let hdr = [0u8, 0, 0, af];
+                let iov = [
+                    libc::iovec { iov_base: hdr.as_ptr() as *mut c_void, iov_len: 4 },
+                    libc::iovec { iov_base: p.as_ptr() as *mut c_void, iov_len: n },
+                ];
+                let r = unsafe { libc::writev(fd, iov.as_ptr(), 2) };
+                if r == 4 + n as isize {
+                    ok += 1;
+                } else if r < 0 {
+                    out2.err.fetch_add(1, Relaxed);
+                    out2.errno.store(std::io::Error::last_os_error().raw_os_error().unwrap_or(-1) as u64, Relaxed);
+                } else {
+                    out2.short.fetch_add(1, Relaxed);
+                }
+            }
+            out2.ok.fetch_add(ok, Relaxed);
+        }
+        tracing::info!("tun writer thread ends");
+    });
+    if let Err(e) = r {
+        tracing::error!("tun writer thread: {e}");
+        return None;
+    }
+    Some(PacketOut::Writer(Arc::new(move |pkts: &[&[u8]]| {
+        let mut v = Vec::with_capacity(pkts.iter().map(|p| p.len() + 2).sum());
+        for p in pkts {
+            v.extend_from_slice(&(p.len() as u16).to_be_bytes());
+            v.extend_from_slice(p);
+        }
+        if tx.try_send(v).is_err() {
+            let d = out.drops.fetch_add(pkts.len() as u64, Relaxed) + pkts.len() as u64;
+            tracing::debug!("tun writer: queue full, {d} packets dropped so far");
+        }
+    })))
+}
+
+/// `tun_reader`: packets between the reader thread and the runtime (about 25 ms at 500 Mbit/s);
+/// the standing queue belongs in the gate, this only covers the runtime's turns.
+const TUN_READER_QUEUE: usize = 1024;
+static TUN_READER_DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn spawn_tun_reader(h: client::Handle, fd: i32) {
+    let rt = tokio::runtime::Handle::current();
+    // The reader thread never touches the QUIC connection: quinn holds the connection lock while
+    // it sends (up to 20 datagrams per turn), and a reader calling `send_datagram` from another
+    // thread spent its time waiting for that lock while the utun's 512 KB buffer overflowed
+    // (2026-11-13: upload 207 Mbit/s). Packets go through a queue to a task on the runtime, which
+    // hands them to the gate between quinn's turns; use with `threads: 0` so that task and the
+    // connection driver share one thread and the lock is never contended.
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<(bytes::BytesMut, usize)>(TUN_READER_QUEUE);
+    let h2 = h.clone();
+    tokio::spawn(async move {
+        while let Some((b, n)) = rx.recv().await {
+            h2.send_buf(b, n);
+            for _ in 0..63 {
+                match rx.try_recv() {
+                    Ok((b, n)) => h2.send_buf(b, n),
+                    Err(_) => break,
+                }
+            }
+        }
+    });
+    let r = std::thread::Builder::new().name("maski-tunrd".into()).spawn(move || {
+        data_thread_qos();
+        let _g = rt.enter();
+        tracing::info!("tun reader thread on fd {fd}");
+        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        let mut b = bytes::BytesMut::new();
+        loop {
+            if h.is_stopped() { break; }
+            if b.len() < 2048 { b = bytes::BytesMut::with_capacity(2048); b.resize(2048, 0); }
+            let off = client::HEADROOM - 4;
+            let r = unsafe { libc::read(fd, b.as_mut_ptr().add(off) as *mut c_void, 2048 - off) };
+            if r > 4 {
+                let pkt = std::mem::take(&mut b);
+                if tx.try_send((pkt, r as usize - 4)).is_err() {
+                    let d = TUN_READER_DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if d.is_power_of_two() { tracing::info!("tun reader: queue full, {d} packets dropped so far"); }
+                }
+                continue;
+            }
+            if r == 0 { break; }
+            if r > 0 { continue; }
+            let e = std::io::Error::last_os_error();
+            match e.kind() {
+                std::io::ErrorKind::Interrupted => continue,
+                std::io::ErrorKind::WouldBlock => {
+                    pfd.revents = 0;
+                    let p = unsafe { libc::poll(&mut pfd, 1, 300) };
+                    if p > 0 && pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 { break; }
+                }
+                _ => { tracing::info!("tun reader: {e}"); break; }
+            }
+        }
+        tracing::info!("tun reader thread ends");
+    });
+    if let Err(e) = r { tracing::error!("tun reader thread: {e}"); }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn wait(what: &str, f: impl Fn() -> bool) {
+        let t0 = Instant::now();
+        while !f() {
+            assert!(t0.elapsed() < Duration::from_secs(5), "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A network change before MASKI_EVENT_CONNECTED must reach the connect attempts: the first
+    /// connect retries without end, and before the fix every attempt kept binding the start-up
+    /// interface. The server is a documentation address (192.0.2.1) and the start-up interface does
+    /// not exist, so no attempt sends anything until the change; after it, sockets go on lo0 only.
+    #[test]
+    fn network_change_while_connecting_rebinds_attempts() {
+        let cfg = CString::new(r#"{"server":"192.0.2.1:443","pin":"webpki","user":"u","pass":"p","interface":"maski-gone0"}"#).unwrap();
+        let h = unsafe { maski_start(cfg.as_ptr(), -1, None, None, std::ptr::null_mut()) };
+        assert!(!h.is_null());
+        let m = unsafe { &*h };
+        wait("the connecting client", || m.starting.lock().unwrap().is_some());
+        let on_lo0 = || m.starting.lock().unwrap().as_ref().is_some_and(|c| c.sock_ifaces().iter().any(|i| i == "lo0"));
+        assert!(!on_lo0());
+        let lo0 = CString::new("lo0").unwrap();
+        unsafe { maski_network_changed(h, lo0.as_ptr()) };
+        wait("an attempt on lo0", on_lo0);
+        assert!(m.client.lock().unwrap().is_none(), "connected to a documentation address?");
+        unsafe { maski_stop(h) };
+    }
+
+    /// A starting client (never connects: its interface does not exist) to deliver packets through.
+    fn idle_client() -> (*mut MaskiHandle, client::Handle) {
+        let cfg = CString::new(r#"{"server":"192.0.2.1:443","pin":"webpki","user":"u","pass":"p","interface":"maski-gone0"}"#).unwrap();
+        let h = unsafe { maski_start(cfg.as_ptr(), -1, None, None, std::ptr::null_mut()) };
+        assert!(!h.is_null());
+        let m = unsafe { &*h };
+        wait("the connecting client", || m.starting.lock().unwrap().is_some());
+        let c = m.starting.lock().unwrap().clone().unwrap();
+        (h, c)
+    }
+
+    fn writer_for(c: &client::Handle, fd: i32) -> PacketOut {
+        spawn_tun_writer(fd, c.out_counters()).unwrap()
+    }
+
+    fn deliver(c: &client::Handle, pkts: &[bytes::Bytes]) {
+        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(c.test_deliver(pkts));
+    }
+
+    fn ipv4(n: usize) -> bytes::Bytes {
+        let mut p = vec![0u8; n];
+        p[0] = 0x45;
+        p.into()
+    }
+
+    /// `tun_reader` (Mac arq profiles): the STATS line's `wr` counts packets the utun took, not
+    /// packets handed to the writer thread. A failing write is `wrerr` with its errno.
+    #[test]
+    fn tun_writer_counts_failed_writes() {
+        let (h, c) = idle_client();
+        let ro = CString::new("/dev/null").unwrap();
+        let fd = unsafe { libc::open(ro.as_ptr(), libc::O_RDONLY) };
+        assert!(fd >= 0);
+        c.set_output(Some(writer_for(&c, fd)));
+        deliver(&c, &[ipv4(100), ipv4(100), ipv4(100)]);
+        wait("the writer", || c.test_out().iter().sum::<u64>() >= 3);
+        std::thread::sleep(Duration::from_millis(50));
+        let o = c.test_out();
+        assert_eq!(o, [0, 3, 0, 0], "[written, failed, short, dropped] for writes that all fail (EBADF)");
+        c.set_output(None);
+        unsafe { maski_stop(h) };
+        unsafe { libc::close(fd) };
+    }
+
+    /// A writer that cannot keep up (the utun stand-in is not read): batches that find the queue
+    /// full are dropped, and counted as dropped, not as written; `wr` equals what arrived.
+    #[test]
+    fn tun_writer_counts_queue_drops_apart() {
+        let (h, c) = idle_client();
+        let mut sv = [0i32; 2];
+        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) }, 0);
+        c.set_output(Some(writer_for(&c, sv[0])));
+        const N: u64 = 600;
+        const LEN: usize = 1000;
+        for _ in 0..N {
+            deliver(&c, &[ipv4(LEN)]);
+        }
+        // Nobody reads yet: the writer blocks after a few packets and the queue (256) overflows.
+        let mut got = 0usize;
+        let tv = libc::timeval { tv_sec: 0, tv_usec: 300_000 };
+        unsafe { libc::setsockopt(sv[1], libc::SOL_SOCKET, libc::SO_RCVTIMEO, (&tv as *const libc::timeval).cast(), std::mem::size_of::<libc::timeval>() as u32) };
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let r = unsafe { libc::read(sv[1], buf.as_mut_ptr().cast(), buf.len()) };
+            if r <= 0 { break; }
+            got += r as usize;
+        }
+        assert_eq!(got % (4 + LEN), 0);
+        let arrived = (got / (4 + LEN)) as u64;
+        let o = c.test_out();
+        assert!(arrived < N, "nothing was dropped ({arrived} of {N} arrived): the test did not overflow the queue");
+        assert_eq!(o[0], arrived, "wr = packets that reached the utun ([written, failed, short, dropped] = {o:?})");
+        assert_eq!(o[0] + o[1] + o[2] + o[3], N, "every packet accounted for once ({o:?})");
+        c.set_output(None);
+        unsafe { maski_stop(h) };
+        unsafe { libc::close(sv[0]); libc::close(sv[1]); }
+    }
 }

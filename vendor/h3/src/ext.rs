@@ -15,6 +15,9 @@ impl Protocol {
     pub const CONNECT_UDP: Protocol = Protocol(ProtocolInner::ConnectUdp);
     /// RFC 9484 protocol (local patch for the maski spike)
     pub const CONNECT_IP: Protocol = Protocol(ProtocolInner::ConnectIp);
+    /// Any other `:protocol` value (local patch for maski: a server answers such an extended
+    /// CONNECT like any other request instead of resetting the stream as malformed)
+    pub const OTHER: Protocol = Protocol(ProtocolInner::Other);
 
     /// Return a &str representation of the `:protocol` pseudo-header value
     #[inline]
@@ -23,6 +26,7 @@ impl Protocol {
             ProtocolInner::WebTransport => "webtransport",
             ProtocolInner::ConnectUdp => "connect-udp",
             ProtocolInner::ConnectIp => "connect-ip",
+            ProtocolInner::Other => "other",
         }
     }
 }
@@ -32,6 +36,7 @@ enum ProtocolInner {
     WebTransport,
     ConnectUdp,
     ConnectIp,
+    Other,
 }
 
 /// Error when parsing the protocol
@@ -45,7 +50,8 @@ impl FromStr for Protocol {
             "webtransport" => Ok(Self(ProtocolInner::WebTransport)),
             "connect-udp" => Ok(Self(ProtocolInner::ConnectUdp)),
             "connect-ip" => Ok(Self(ProtocolInner::ConnectIp)),
-            _ => Err(InvalidProtocol),
+            "" => Err(InvalidProtocol),
+            _ => Ok(Self(ProtocolInner::Other)),
         }
     }
 }

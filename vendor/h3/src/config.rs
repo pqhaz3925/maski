@@ -120,15 +120,23 @@ impl TryFrom<Config> for frame::Settings {
             frame::SettingId::ENABLE_CONNECT_PROTOCOL,
             enable_extended_connect as u64,
         )?;
-        settings.insert(
-            frame::SettingId::ENABLE_WEBTRANSPORT,
-            enable_webtransport as u64,
-        )?;
-        settings.insert(frame::SettingId::H3_DATAGRAM, enable_datagram as u64)?;
-        settings.insert(
-            frame::SettingId::WEBTRANSPORT_MAX_SESSIONS,
-            max_webtransport_sessions,
-        )?;
+        // Local patch for maski: settings that are off are not sent (they default to off), so
+        // the SETTINGS frame does not carry h3's own zero-valued WebTransport identifiers.
+        if enable_webtransport {
+            settings.insert(
+                frame::SettingId::ENABLE_WEBTRANSPORT,
+                enable_webtransport as u64,
+            )?;
+        }
+        if enable_datagram {
+            settings.insert(frame::SettingId::H3_DATAGRAM, enable_datagram as u64)?;
+        }
+        if max_webtransport_sessions > 0 {
+            settings.insert(
+                frame::SettingId::WEBTRANSPORT_MAX_SESSIONS,
+                max_webtransport_sessions,
+            )?;
+        }
 
         Ok(settings)
     }

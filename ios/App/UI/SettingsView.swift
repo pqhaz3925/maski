@@ -90,6 +90,8 @@ struct ProfileView: View {
                     Row(title: "SNI", value: p.sni.isEmpty ? "—" : p.sni, chevron: false)
                     Hairline()
                     Row(title: "Протокол", value: "MASQUE", chevron: false)
+                    Hairline()
+                    ToggleRow(title: "Повторная отправка", isOn: Binding(get: { p.arqOn }, set: { ctl.setArq(p.id, $0) }))
                 }
                 .padding(.top, 20)
                 Card {

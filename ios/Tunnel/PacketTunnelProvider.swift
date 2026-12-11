@@ -102,7 +102,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     /// «Российские сайты напрямую» at connect: false = in the first settings call (the default),
     /// true = tunnel up first, the Russian routes in a second call (`ru_stage` in the configuration).
     private var ruStaged = false
-    private var address = "10.90.0.2"
+    private var address = TunnelAddress()
     private var serverIP = ""
     private let monitor = NWPathMonitor()
     /// Per-type monitors: the candidates for a fallback (status and Low Data Mode of each).
@@ -144,8 +144,10 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
 
         // Credentials: the profile in the shared Keychain, or (old test configurations) inline.
         var server = "", pin = "", user = "", pass = "", sni = "", name = "?"
+        arq = false
         if let id = pc["profile"] as? String, let p = ProfileStore.get(id) {
             server = p.server; pin = p.pin; user = p.user; pass = p.pass; sni = p.sni; name = p.name
+            arq = p.arqOn
         } else if let s = pc["server"] as? String, let pi = pc["pin"] as? String, let u = pc["user"] as? String, let pw = pc["pass"] as? String {
             server = s; pin = pi; user = u; pass = pw; name = pc["profile_name"] as? String ?? "?"
         }
@@ -169,6 +171,8 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         maski_set_log(rustLog, Int32(pc["log_level"] as? Int ?? (logStore.verbose ? 4 : 3)))
 
         queue.async {
+            let session = TunnelAddress()
+            self.address = session
             self.pending = completionHandler
             self.stopping = false
             self.connected = false
@@ -199,6 +203,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                 // A host name is resolved here, outside the tunnel (the library wants an address).
                 let resolved = Self.resolve(server)
                 self.queue.async {
+                    guard self.address === session, !self.stopping else { return }
                     guard let resolved else {
                         tlog("start: cannot resolve \(server)")
                         journal(JEvent(t: nowMs(), k: .fail, a: "адрес сервера"))
@@ -230,6 +235,11 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         return (ip, "\(ip):\(port)")
     }
 
+    /// The profile's «Повторная отправка» (library `arq`).
+    private var arq = false
+    /// utun MTU: 1360, 4 bytes less with arq, unless the configuration names one.
+    private var tunMtu: Int { settings["tun_mtu"] as? Int ?? (arq ? 1356 : 1360) }
+
     private func launch(server: String, pin: String, user: String, pass: String, sni: String, wantMode: String) {
         var fd: Int32 = -1
         if wantMode != "callback" {
@@ -254,6 +264,15 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         cfg["pass"] = pass
         if !sni.isEmpty { cfg["sni"] = sni }
         if pinIface, let i = curIface { cfg["interface"] = i }
+        if arq {
+            // In-tunnel loss recovery (docs/throughput.md); only takes effect when the server has
+            // it too. The utun MTU is 4 bytes lower (`tunMtu`): the arq number must fit one
+            // datagram with a full-size packet. The reorder buffer stays at the library's 4 MB
+            // (the extension's memory limit; on LTE it held up to 2.75 MB at 60 Mbit/s).
+            for (k, v) in ["arq": true, "tun_mtu": tunMtu] as [String: Any] where cfg[k] == nil {
+                cfg[k] = v
+            }
+        }
         guard let data = try? JSONSerialization.data(withJSONObject: cfg), let json = String(data: data, encoding: .utf8) else {
             finishStart(NEVPNError(.configurationInvalid)); return
         }
@@ -269,12 +288,13 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     func onEvent(_ kind: Int32, _ json: String) {
         let obj = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any] ?? [:]
         queue.async {
+            guard !self.stopping else { return }
             switch kind {
             case MASKI_EVENT_CONNECTED:
                 tlog("EVENT connected \(json) after \(nowMs() - self.startMs) ms")
                 self.connectInfo = obj
                 self.connectInfo["since_start_ms"] = nowMs() - self.startMs
-                self.address = obj["address"] as? String ?? "10.90.0.2"
+                self.address.request(obj["address"] as? String ?? "10.90.0.2")
                 self.connected = true
                 self.tracker?.connected(handshakeMs: (obj["connect_ms"] as? NSNumber)?.doubleValue)
                 self.lastAlts = nil
@@ -298,16 +318,24 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                 let label = self.tracker?.label(type: self.ifaceTypes[to] ?? (to.hasPrefix("pdp_ip") ? .cellular : .wifi)) ?? to
                 tlog("EVENT path \(json) -> \(label)")
                 self.tracker?.libSwitch(to: to, label: label, why: why, silentMs: silent, stats: self.currentStats())
+            case MASKI_EVENT_ADDRESS:
+                // The server gave another tunnel address on a reconnect; it refuses packets from the old
+                // one, so the interface must carry the new address (flows on the old one are lost).
+                guard self.connected, let ip = obj["address"] as? String else { return }
+                tlog("EVENT address \(json) (was \(self.address.requested))")
+                // An in-flight apply checks the latest request on completion.
+                if self.address.request(ip), self.applyQueue.isEmpty, self.address.applied != ip {
+                    self.applySettings { _ in }
+                }
             case MASKI_EVENT_FAILED:
                 tlog("EVENT failed \(json)")
                 journal(JEvent(t: nowMs(), k: .fail, a: String((obj["error"] as? String ?? "ошибка").prefix(60))))
                 self.finishStart(NEVPNError(.connectionFailed))
             case MASKI_EVENT_STOPPED:
                 tlog("EVENT stopped")
-                if !self.stopping {
-                    self.finishStart(NEVPNError(.connectionFailed))
-                    self.cancelTunnelWithError(NEVPNError(.connectionFailed))
-                }
+                self.endSettings()
+                self.finishStart(NEVPNError(.connectionFailed))
+                self.cancelTunnelWithError(NEVPNError(.connectionFailed))
             default:
                 tlog("EVENT \(kind) \(json)")
             }
@@ -334,7 +362,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         return out
     }
 
-    private func buildSettings(withRU: Bool) -> (NEPacketTunnelNetworkSettings, Int) {
+    private func buildSettings(address: String, withRU: Bool) -> (NEPacketTunnelNetworkSettings, Int) {
         let s = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: serverIP.isEmpty ? (settings["server_ip"] as? String ?? "192.0.2.1") : serverIP)
         let v4 = NEIPv4Settings(addresses: [address], subnetMasks: ["255.255.255.0"])
         let parts = address.split(separator: ".")
@@ -376,10 +404,12 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             v6.excludedRoutes = ex6
             excluded = ex4.count + ex6.count
             s.ipv6Settings = v6
-            // The server's resolver on its tunnel address (the pool's .1, inside the always-included
-            // tunnel /24): its answers drive the work-domain routing on the server (see
-            // docs/workdomains-handoff.md). Test configurations can name other servers with "dns".
-            let gw = parts.count == 4 ? "\(parts[0]).\(parts[1]).\(parts[2]).1" : "10.90.0.1"
+            // The server's resolver on its tunnel address: its answers drive the work-domain routing
+            // on the server (see docs/workdomains-handoff.md). A server that names it (event "dns")
+            // is believed; else the old guess, the .1 of our /24. Test configurations can name
+            // other servers with "dns".
+            let named = (connectInfo["dns"] as? String).flatMap { isIPLiteral($0) && !$0.contains(":") ? $0 : nil }
+            let gw = named ?? (parts.count == 4 ? "\(parts[0]).\(parts[1]).\(parts[2]).1" : "10.90.0.1")
             let servers = (settings["dns"] as? [String]).flatMap { $0.isEmpty ? nil : $0 } ?? [gw]
             let dns = NEDNSSettings(servers: servers)
             dns.matchDomains = [""]
@@ -388,53 +418,86 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             v4.includedRoutes = [tunnelNet]
         }
         s.ipv4Settings = v4
-        s.mtu = NSNumber(value: settings["tun_mtu"] as? Int ?? 1360)
+        s.mtu = NSNumber(value: tunMtu)
         return (s, excluded)
     }
 
-    private var applying = false
+    // Includes the in-flight call, so stop can answer all outstanding app messages once.
     private var applyQueue: [(Bool, ([String: Any]) -> Void)] = []
 
-    /// Build and apply the network settings; `done` gets the measurement (on `queue`). Calls run
-    /// one at a time (a later one waits for the one in flight), on `queue`.
+    private func endSettings() {
+        connected = false
+        address = TunnelAddress() // Invalidate completions and delayed retries from this session.
+        let queued = applyQueue
+        applyQueue.removeAll()
+        for (_, done) in queued { done(["ok": false, "error": "tunnel stopped"]) }
+    }
+
+    /// Build and apply the network settings one at a time on `queue`.
     private func applySettings(withRU: Bool = true, _ done: @escaping ([String: Any]) -> Void) {
-        if applying { applyQueue.append((withRU, done)); return }
-        applying = true
-        applyNow(withRU: withRU) { r in
-            done(r)
-            self.applying = false
-            if !self.applyQueue.isEmpty {
-                let (w, d) = self.applyQueue.removeFirst()
-                self.applySettings(withRU: w, d)
-            }
+        guard connected, !stopping else { done(["ok": false, "error": "tunnel stopped"]); return }
+        applyQueue.append((withRU, done))
+        if applyQueue.count == 1 { applyNext() }
+    }
+
+    private func retryAddress(after delay: Int) {
+        let session = address
+        let revision = session.revision
+        queue.asyncAfter(deadline: .now() + .milliseconds(delay)) { [weak self] in
+            guard let self, self.address === session, session.revision == revision else { return }
+            self.applySettings { _ in }
         }
     }
 
-    private func applyNow(withRU: Bool, _ done: @escaping ([String: Any]) -> Void) {
+    private func applyNext() {
+        let withRU = applyQueue[0].0
+        let session = address
+        let ip = session.begin()
+        let opts = routeOpts
         let t0 = DispatchTime.now().uptimeNanoseconds
         let fp0 = ProcMetrics.read().footprint
-        let (s, excluded) = buildSettings(withRU: withRU)
+        let (s, excluded) = buildSettings(address: ip, withRU: withRU)
         let tBuilt = DispatchTime.now().uptimeNanoseconds
         let fpBuilt = ProcMetrics.read().footprint
         setTunnelNetworkSettings(s) { err in
             self.queue.async {
+                guard self.address === session, let (_, done) = self.applyQueue.first else { return }
                 let t1 = DispatchTime.now().uptimeNanoseconds
                 let fp1 = ProcMetrics.read().footprint
                 var r: [String: Any] = [
                     "excluded": excluded, "build_ms": Double(tBuilt - t0) / 1e6, "apply_ms": Double(t1 - tBuilt) / 1e6,
                     "fp_before": fp0, "fp_built": fpBuilt, "fp_after": fp1, "fp_peak": ProcMetrics.read().footprintPeak,
-                    "ok": err == nil, "opts": self.routeOpts, "t": nowMs(),
+                    "ok": err == nil, "opts": opts, "address": ip, "t": nowMs(),
                 ]
                 if let err { r["error"] = "\(err)" }
                 self.lastApply = r
-                tlog("settings \(err == nil ? "applied" : "FAILED \(err!)") addr=\(self.address) route=\(self.route) mode=\(self.tunMode) excluded=\(excluded) build=\(Int(r["build_ms"] as! Double)) ms apply=\(Int(r["apply_ms"] as! Double)) ms fp \(fp0 >> 10)->\(fpBuilt >> 10)->\(fp1 >> 10) KB")
-                if let err {
-                    self.finishStart(err)
-                } else {
+                tlog("settings \(err == nil ? "applied" : "FAILED \(err!)") addr=\(ip) route=\(self.route) mode=\(self.tunMode) excluded=\(excluded) build=\(Int(r["build_ms"] as! Double)) ms apply=\(Int(r["apply_ms"] as! Double)) ms fp \(fp0 >> 10)->\(fpBuilt >> 10)->\(fp1 >> 10) KB")
+                let next = session.complete(ip, success: err == nil)
+                switch next {
+                case .current:
                     if self.tunMode == "callback" && self.pending != nil { self.readLoop() }
                     self.finishStart(nil)
+                case .failed:
+                    let failure = err ?? NEVPNError(.connectionFailed)
+                    let started = self.pending == nil
+                    self.applyQueue.removeFirst()
+                    done(r)
+                    self.endSettings()
+                    self.finishStart(failure)
+                    if started { self.cancelTunnelWithError(failure) }
+                    return
+                case .retry(let delay):
+                    self.retryAddress(after: delay)
+                case .applyLatest:
+                    break
                 }
                 done(r)
+                self.applyQueue.removeFirst()
+                if !self.applyQueue.isEmpty {
+                    self.applyNext()
+                } else if next == .applyLatest {
+                    self.applySettings { _ in }
+                }
             }
         }
     }
@@ -467,6 +530,8 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         tlog("stopTunnel reason=\(reason.rawValue)")
         queue.async {
             self.stopping = true
+            self.endSettings()
+            self.finishStart(NEVPNError(.connectionFailed))
             self.monitor.cancel()
             self.cellMon.cancel()
             self.wifiMon.cancel()
@@ -482,12 +547,22 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
+    // Always logged (rare, and the evidence for silences that are the phone asleep rather than
+    // the path dead: docs/slow-link.md).
     override func sleep(completionHandler: @escaping () -> Void) {
-        queue.async { self.sleeps += 1; vlog("sleep #\(self.sleeps)"); completionHandler() }
+        queue.async { self.sleeps += 1; tlog("sleep #\(self.sleeps)"); completionHandler() }
     }
 
     override func wake() {
-        queue.async { self.wakes += 1; vlog("wake #\(self.wakes)") }
+        queue.async {
+            self.wakes += 1
+            if let h = self.handle {
+                maski_provider_woke(h)
+                tlog("wake #\(self.wakes) detector notified")
+            } else {
+                tlog("wake #\(self.wakes)")
+            }
+        }
     }
 
     // MARK: - network path
@@ -568,7 +643,8 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     @discardableResult
     private func sample() -> Sample {
         var st = MaskiStats()
-        let has = handle.map { maski_stats($0, &st) } ?? false
+        var observation = MaskiRttSample()
+        let has = handle.map { maski_stats_with_rtt($0, &st, &observation) } ?? false
         sampleSeq += 1
         let s = Sample(seq: sampleSeq, tMs: nowMs(), m: ProcMetrics.read(), s: st, hasStats: has)
         samples.push(s)
@@ -577,7 +653,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         winMaxFp = max(winMaxFp, s.m.footprint)
         winMinAvail = min(winMinAvail, s.m.available)
-        if has && connected { tracker?.tick(st, now: s.tMs) }
+        if has && connected { tracker?.tick(st, observation: observation, now: s.tMs) }
         return s
     }
 
@@ -621,9 +697,15 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                 resp = self.status(self.sample())
             case "session":
                 // Home: the live session record plus the current latency and network type.
+                if req["probe"] as? Bool == true, self.connected, !self.stopping, let h = self.handle {
+                    maski_request_rtt(h)
+                }
                 let st = self.currentStats()
                 if let t = self.tracker, let d = try? JSONEncoder().encode(t.session) { resp["session"] = String(decoding: d, as: UTF8.self) }
-                resp["rtt_ms"] = st.map { Double($0.rtt_us) / 1000 } ?? 0
+                if let p = self.tracker?.currentLatency(st) {
+                    resp["rtt_ms"] = p.r
+                    resp["rtt_at"] = p.t
+                }
                 resp["net"] = self.tracker?.netLabel ?? "-"
                 resp["fp"] = ProcMetrics.read().footprint
             case "fallback":

@@ -43,7 +43,7 @@ struct HomeView: View {
     private var subtitle: String {
         switch phase {
         case .on:
-            let start = ctl.connectedDate ?? ctl.live.map { Date(timeIntervalSince1970: Double($0.start) / 1000) } ?? now
+            let start = ctl.live?.startDate ?? ctl.connectedDate ?? now
             let d = RU.duration(UInt64(max(0, now.timeIntervalSince(start)) * 1000))
             return (ctl.status == .reasserting ? "переподключение · " : "\(d) · ") + profileName
         default:
@@ -137,19 +137,23 @@ struct HomeView: View {
     @ViewBuilder private var latencyCard: some View {
         let on = phase == .on || phase == .turningOn
         let s = on ? (ctl.live ?? ctl.lastSession.flatMap { $0.end == nil ? $0 : nil }) : ctl.lastSession
+        let current = ctl.rttMs
+        let past = on && current == nil && ctl.isUp ? ctl.live?.pts.last : nil
+        let value = current ?? past.map { Double($0.r) }
+        let title = past.map { "Последний замер · \(RU.duration($0.age(at: now))) назад" } ?? "Задержка"
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(on ? "Задержка" : "Прошлый сеанс")
+                Text(on ? title : "Прошлый сеанс")
                     .font(.system(size: 13))
                     .foregroundStyle(Color.ink2)
-                Text(on ? (ctl.rttMs.map { "\(Int($0.rounded())) мс" } ?? "—") : (s.map { RU.duration($0.durationMs) } ?? "—"))
+                Text(on ? (value.map { "\(Int($0.rounded())) мс" } ?? "—") : (s.map { RU.duration($0.durationMs) } ?? "—"))
                     .font(.system(size: 28, weight: .semibold))
                     .tracking(-0.28)
                     .monospacedDigit()
-                    .foregroundStyle(on ? Color.ink : Color.ink2)
+                    .foregroundStyle(on && past == nil ? Color.ink : Color.ink2)
                     .accessibilityIdentifier("latency")
             }
-            LatencyChart(session: s, live: on, now: now)
+            LatencyChart(session: s, live: on, showCurrent: current != nil, now: now)
                 .padding(.top, 8)
             Hairline().padding(.top, 10)
             HStack(spacing: 12) {

@@ -92,9 +92,9 @@ struct JournalView: View {
         switch e.k {
         case .on: return ("Надета", e.v.map { "\(Int($0.rounded())) мс" } ?? "")
         case .off: return ("Снята", e.a ?? "")
-        case .net: return ("\(e.a ?? "?") → \(e.b ?? "?")", e.v.map { RU.seconds($0) } ?? "без паузы")
+        case .net: return ("\(e.a ?? "?") → \(e.b ?? "?")", e.v.map { (e.p == true ? "≥ " : "") + RU.seconds($0) } ?? "без паузы")
         case .rec: return ("Переподключение", e.v.map { RU.seconds($0) } ?? "")
-        case .drop: return ("Обрыв", e.v.map { RU.seconds($0) } ?? "")
+        case .drop: return ("Обрыв", e.v.map { (e.p == true ? "≥ " : "") + RU.seconds($0) } ?? "")
         case .restart: return ("Перезапуск системой", e.a == "log" ? "лог цел" : "лога нет")
         case .fail: return ("Не надета", e.a ?? "")
         }
