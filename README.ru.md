@@ -2,7 +2,7 @@
 
 # maski
 
-[English](README.md) · [Быстрый старт](#быстрый-старт) · [iPhone](ios/README.md) · [Mac](ios/Mac/README.md) · [Замеры](#замеры)
+[English](README.md) · [Идея и протокол](PROTOCOL.ru.md) · [Быстрый старт](#быстрый-старт) · [iPhone](ios/README.md) · [Mac](ios/Mac/README.md) · [Замеры](#замеры)
 
 **maski — IPv4 VPN со своим сервером для сетей, где связь часто меняется.** Ядро на Rust передаёт пакеты из TUN в датаграммах QUIC через MASQUE [CONNECT-IP](https://www.rfc-editor.org/rfc/rfc9484) поверх HTTP/3. При смене сети клиент пробует перенести действующее соединение на новый сокет. Если сеанс уже истёк, клиент подключается заново.
 

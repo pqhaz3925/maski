@@ -2,7 +2,7 @@
 
 # maski
 
-[Русская версия](README.ru.md) · [Quick start](#quick-start) · [iPhone](ios/README.md) · [Mac](ios/Mac/README.md) · [Measurements](#measurements)
+[Русская версия](README.ru.md) · [Protocol and design](PROTOCOL.md) · [Quick start](#quick-start) · [iPhone](ios/README.md) · [Mac](ios/Mac/README.md) · [Measurements](#measurements)
 
 **maski is a self-hosted IPv4 VPN built for changing networks.** The Rust core carries packets from a TUN interface in QUIC DATAGRAMs using MASQUE [CONNECT-IP](https://www.rfc-editor.org/rfc/rfc9484) over HTTP/3. When the path changes, the client tries to move the existing connection to a fresh socket. If the connection has expired, it reconnects.
 
