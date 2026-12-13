@@ -851,10 +851,16 @@ impl Client {
                             }
                             _ => break,
                         },
-                        _ = c2.closed() => break,
+                        _ = c2.closed() => return,
                     }
                 }
-                c2.closed().await;
+                // A FIN or reset ends CONNECT-IP even when QUIC keepalives still work
+                // (RFC 9484 §4.1). This client owns one tunnel per connection: retire
+                // only this generation and let the normal detector handle reconnects.
+                if c2.close_reason().is_none() {
+                    tracing::info!("CONNECT-IP stream ended gen={gen}");
+                    c2.close(0u32.into(), b"CONNECT-IP stream ended");
+                }
             });
         }
         // Server -> packet output for this connection, in batches of what is ready at once.
@@ -2169,6 +2175,58 @@ mod tests {
                 }
             });
             (addr, hold, reply_held)
+        }
+
+        #[tokio::test]
+        async fn reconnects_on_connect_ip_fin() {
+            replace_ended_tunnel(false).await;
+        }
+
+        #[tokio::test]
+        async fn reconnects_on_connect_ip_reset() {
+            replace_ended_tunnel(true).await;
+        }
+
+        async fn replace_ended_tunnel(reset: bool) {
+            let ep = crate::server::tests::server_endpoint(Some(Duration::from_millis(100)));
+            let mut opts = loopback_opts(ep.local_addr().unwrap());
+            opts.dead_ms = 1500;
+            opts.recover = "migrate".into();
+            let ip = Ipv4Addr::new(10, 90, 0, 2);
+            let accept = || async {
+                let conn = ep.accept().await.unwrap().await.unwrap();
+                let mut h3: h3::server::Connection<_, Bytes> = h3::server::builder()
+                    .enable_extended_connect(true).enable_datagram(true)
+                    .build(h3_quinn::Connection::new(conn.clone())).await.unwrap();
+                let (_, mut stream) = h3.accept().await.unwrap().unwrap().resolve_request().await.unwrap();
+                assert!(stream.recv_data().await.unwrap().is_some());
+                let resp = http::Response::builder().status(StatusCode::OK).header("capsule-protocol", "?1");
+                stream.send_response(resp.body(()).unwrap()).await.unwrap();
+                let a = proto::Assigned { request_id: REQ_ID, ip: IpAddr::V4(ip), prefix: 32 };
+                stream.send_data(Bytes::from(proto::address_assign(&[a]))).await.unwrap();
+                (conn, h3, stream)
+            };
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let client = tokio::spawn(start(opts));
+                let (_c1, _h3, mut first) = accept().await;
+                let h = client.await.unwrap().unwrap();
+                assert!(h.stats().connected);
+                // End only the tunnel. Keep the QUIC connection open, including its keepalives.
+                if reset {
+                    first.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+                } else {
+                    first.finish().await.unwrap();
+                }
+                let (c2, _h3_next, _next) = accept().await;
+                until("replacement tunnel", || h.stats().reconnects == 1).await;
+                assert_eq!(h.addr(), ip);
+                let pkt = ipv4_from(ip);
+                h.send_packet(&pkt);
+                let d = c2.read_datagram().await.unwrap();
+                let (_, _, off) = proto::parse_datagram(&d).unwrap();
+                assert_eq!(&d[off..], pkt);
+                h.stop();
+            }).await.expect("CONNECT-IP ended without a usable replacement");
         }
 
         #[tokio::test]
