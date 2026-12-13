@@ -374,11 +374,16 @@ impl Rx {
             b.next = seq;
         }
         let mut d = seq.wrapping_sub(b.next) & SEQ_MASK;
-        if std::mem::take(&mut b.resync) && d > 0 && d < HALF {
-            sh.gaps.fetch_add(d as u64, Ordering::Relaxed);
-            b.forget(b.next, d);
-            b.next = seq;
-            d = 0;
+        // A late packet or duplicate from before the silence says nothing about the
+        // new starting point. Only an in-order or forward sequence consumes resync.
+        if b.resync && d < HALF {
+            b.resync = false;
+            if d > 0 {
+                sh.gaps.fetch_add(d as u64, Ordering::Relaxed);
+                b.forget(b.next, d);
+                b.next = seq;
+                d = 0;
+            }
         }
         if d == 0 {
             let len = pkt.len();
@@ -559,6 +564,44 @@ mod tests {
         assert_eq!(tags(&out), vec![1, 2, 3]);
         rx.push(&sh, t0 + Duration::from_secs(3), &dg(3, 100_010, 9), 2, &mut out);
         assert_eq!(tags(&out), vec![1, 2, 3, 5, 9]);
+        assert_eq!(rx.deadline(), None);
+    }
+
+    #[test]
+    fn old_packets_do_not_consume_resync_after_silence() {
+        let sh = Shared::default();
+        let mut rx = Rx::new(ArqCfg::default());
+        rx.set_rtt(Duration::from_millis(80));
+        let t0 = Instant::now();
+        let mut out = vec![];
+        // Three buckets at the wrap boundary; all expect sequence 0 next.
+        for bk in [0, 1, 2] {
+            rx.push(&sh, t0, &dg(bk, SEQ_MASK, bk), 2, &mut out);
+        }
+        let t1 = t0 + Duration::from_millis(250);
+        // Old path: a duplicate and a previously unseen late packet.
+        rx.push(&sh, t1, &dg(0, SEQ_MASK, 3), 2, &mut out);
+        rx.push(&sh, t1, &dg(1, SEQ_MASK - 1, 4), 2, &mut out);
+        assert_eq!(tags(&out), vec![0, 1, 2, 4]);
+        assert_eq!(sh.dups.load(Ordering::Relaxed), 1);
+        assert_eq!(sh.late.load(Ordering::Relaxed), 1);
+
+        // First fresh packet: skip the lost 0 in buckets 0 and 1; in-order in bucket 2.
+        rx.push(&sh, t1, &dg(0, 1, 5), 2, &mut out);
+        rx.push(&sh, t1, &dg(1, 1, 6), 2, &mut out);
+        rx.push(&sh, t1, &dg(2, 0, 7), 2, &mut out);
+        assert_eq!(tags(&out), vec![0, 1, 2, 4, 5, 6, 7]);
+        assert_eq!(sh.gaps.load(Ordering::Relaxed), 2);
+        assert_eq!(rx.deadline(), None);
+
+        // Ordinary reordering must resume in all buckets, including the in-order case.
+        for (bk, next) in [(0, 2), (1, 2), (2, 1)] {
+            rx.push(&sh, t1, &dg(bk, next + 1, 9), 2, &mut out);
+            assert_eq!(rx.deadline(), Some(t1 + rx.hold()));
+            rx.push(&sh, t1, &dg(bk, next, 8), 2, &mut out);
+        }
+        assert_eq!(tags(&out), vec![0, 1, 2, 4, 5, 6, 7, 8, 9, 8, 9, 8, 9]);
+        assert_eq!(sh.recovered.load(Ordering::Relaxed), 3);
         assert_eq!(rx.deadline(), None);
     }
 
