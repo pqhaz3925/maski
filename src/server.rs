@@ -896,7 +896,7 @@ pub(crate) mod tests {
             dgram_sndbuf: 1 << 20, queue_ms: 0, site: crate::web::Site::new(None, "nginx".into()), arq })
     }
 
-    fn server_endpoint(keepalive: Option<Duration>) -> quinn::Endpoint {
+    pub(crate) fn server_endpoint(keepalive: Option<Duration>) -> quinn::Endpoint {
         let provider = crate::tls::provider();
         let ck = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let key = rustls::pki_types::PrivateKeyDer::Pkcs8(ck.key_pair.serialize_der().into());
