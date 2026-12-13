@@ -264,9 +264,10 @@ impl KillableSocket {
     pub fn listen_also(&self, old: &Arc<KillableSocket>) {
         let now = Instant::now();
         let mut v: Vec<(Instant, Arc<KillableSocket>)> = std::mem::take(&mut *old.prev.lock().unwrap());
-        v.push((now, old.clone()));
+        // The inherited list is already newest first. Reversing it at every move
+        // would evict the socket from two moves ago when the list fills up.
+        v.insert(0, (now, old.clone()));
         v.retain(|(t, s)| now.saturating_duration_since(*t) < PREV_KEEP && !s.dead.load(Ordering::Relaxed));
-        v.reverse();
         v.truncate(PREV_MAX);
         *self.prev.lock().unwrap() = v;
     }
@@ -2049,6 +2050,34 @@ pub fn stats_line(c: &quinn::Connection) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn repeated_moves_keep_the_most_recent_sockets() {
+        let epoch = Instant::now();
+        let sockets: Vec<_> = (0..PREV_MAX + 2).map(|_| {
+            let s = udp_socket("127.0.0.1:0".parse().unwrap(), None, 64 * 1024).unwrap();
+            KillableSocket::new(s, Default::default(), epoch, Default::default()).unwrap()
+        }).collect();
+        for pair in sockets.windows(2) {
+            pair[1].listen_also(&pair[0]);
+        }
+        let current = sockets.last().unwrap();
+        assert_eq!(current.prev_count(), PREV_MAX);
+        // The socket from two moves ago used to be evicted instead of the oldest one.
+        let recent = &sockets[sockets.len() - 3];
+        let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.send_to(b"late", recent.local_addr().unwrap()).unwrap();
+        let mut buf = [0; 128];
+        let mut meta = [RecvMeta::default()];
+        let recv = std::future::poll_fn(|cx| current.poll_recv(cx, &mut [IoSliceMut::new(&mut buf)], &mut meta));
+        let n = tokio::time::timeout(Duration::from_secs(2), recv).await.expect("late reply lost").unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(&buf[..meta[0].len], b"late");
+        let prev = current.prev.lock().unwrap();
+        for ((_, actual), expected) in prev.iter().zip(sockets.iter().rev().skip(1)) {
+            assert!(Arc::ptr_eq(actual, expected));
+        }
+    }
 
     #[test]
     fn chart_request_expires_and_is_consumed_once() {
